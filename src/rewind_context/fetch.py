@@ -53,6 +53,7 @@ PLAIN = (
     ("copyright", "the video is blocked or was taken down over copyright"),
     ("has been removed", "the video was removed"),
     ("no longer available", "the video is no longer available"),
+    ("available in your country", "YouTube does not show the video in your country"),
 )
 
 
@@ -61,8 +62,10 @@ def why_gone(message: str) -> str:
     for marker, words in PLAIN:
         if marker in low:
             return words
-    # What yt-dlp said, without its "ERROR: [youtube] <id>:" in front.
-    return re.sub(r"^(ERROR:\s*)?(\[[\w:+-]+\]\s*)?([\w-]{11}:\s*)?", "", message)[:240]
+    # What yt-dlp said, without what stands before it: "ERROR: [youtube] <id>:", and before that
+    # whatever this program said it was doing ("could not download the audio:").
+    said = re.split(r"\bERROR:\s*", message)[-1]
+    return re.sub(r"^\[[\w:+-]+\]\s+(?:[\w-]{11}:\s*)?", "", said).strip()[:240]
 
 
 class FetchError(Exception):

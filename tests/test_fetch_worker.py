@@ -202,7 +202,12 @@ class Fetch(LibraryCase):
             ("ERROR: [youtube] AAAAAAAAAAA: Video unavailable. This video has been removed by the uploader", "the uploader removed the video"),
             ("ERROR: [youtube] AAAAAAAAAAA: This video is no longer available because the YouTube account associated with this video has been terminated.", "the uploader's account was closed"),
             ("ERROR: [youtube] AAAAAAAAAAA: Video unavailable. This video contains content from a label, who has blocked it on copyright grounds", "the video is blocked or was taken down over copyright"),
+            ("ERROR: [youtube] AAAAAAAAAAA: Video unavailable. The uploader has not made this video available in your country", "YouTube does not show the video in your country"),
+            # No plain words for it: what yt-dlp said, without what stands before it.
             ("ERROR: [youtube] AAAAAAAAAAA: Video unavailable", "Video unavailable"),
+            ("could not download the audio: ERROR: [youtube] AAAAAAAAAAA: Video unavailable", "Video unavailable"),
+            ("could not download the audio: ERROR: Video unavailable", "Video unavailable"),
+            ("Unavailable: this video is not available here", "Unavailable: this video is not available here"),
         ):
             self.assertTrue(fetch.gone(said), said)
             self.assertEqual(fetch.why_gone(said), plain)
@@ -470,6 +475,9 @@ class Transcribing(LibraryCase):
             done = transcribe.transcribe_video("AAAAAAAAAAA", dict(op), {"transcribe": "local"}, workdir=str(self.home))
         self.assertEqual(done["status"], "none")
         self.assertEqual(done["error"], "no captions, and the audio cannot be had: the video is age-restricted, and YouTube gives those only to a signed-in viewer (see the cookies_from_browser setting)")
+        with fake_ytdlp(error="ERROR: [youtube] AAAAAAAAAAA: Video unavailable"):
+            done = transcribe.transcribe_video("AAAAAAAAAAA", dict(op), {"transcribe": "local"}, workdir=str(self.home))
+        self.assertEqual((done["status"], done["error"]), ("none", "no captions, and the audio cannot be had: Video unavailable"))
         with fake_ytdlp(error="ERROR: unable to download video data: timed out"):
             with self.assertRaises(fetch.FetchError):
                 transcribe.transcribe_video("AAAAAAAAAAA", dict(op), {"transcribe": "local"}, workdir=str(self.home))
