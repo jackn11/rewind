@@ -749,6 +749,16 @@ class Store:
         with self.db:
             return self.db.execute(sql, args).rowcount
 
+    def bring_forward(self, video_id=None) -> int:
+        """Make the videos that are waiting for a later try due now. Returns how many."""
+        sql = "UPDATE videos SET transcript_next_at = NULL WHERE transcript_status = 'pending' AND transcript_next_at > ?"
+        args = [now_iso()]
+        if video_id:
+            sql += " AND id = ?"
+            args.append(video_id)
+        with self.db:
+            return self.db.execute(sql, args).rowcount
+
     def hold_fetching(self, minutes: float) -> None:
         """No transcript is fetched for a while: YouTube is turning this address away. Kept in
         the library, so that a run started in the meantime does not ask again."""

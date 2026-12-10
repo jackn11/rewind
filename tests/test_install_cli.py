@@ -96,6 +96,30 @@ class Install(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("refusing", self.run_cli("status").stdout)
 
+    def test_a_retry_tries_the_waiting_ones_now(self):
+        from rewind_context.store import Store
+
+        self.run_cli("config", "stay_minutes", "0")
+        self.run_cli("config", "fetch_transcripts", "false")  # this test asks YouTube nothing
+        store = Store(self.home / "library" / "rewind.db")
+        for video_id in ("AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"):
+            store.apply({"type": "watch", "video": {"id": video_id}, "session": {"id": "s-" + video_id, "ranges": [[0, 40]]}})
+        # One failed a moment ago and waits for its next try, one has no captions, one was never tried.
+        store.apply({"type": "transcript", "video_id": "AAAAAAAAAAA", "status": "pending", "error": "timed out", "attempts": 3, "next_at": "2099-01-01T00:00:00Z"})
+        store.apply({"type": "transcript", "video_id": "BBBBBBBBBBB", "status": "none", "error": "the video has no captions"})
+        self.assertEqual(store.due_transcripts(), ["CCCCCCCCCCC"])
+        store.close()
+        result = self.run_cli("fetch", "--retry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2 videos queued again", result.stdout)
+        store = Store(self.home / "library" / "rewind.db")
+        self.assertEqual(sorted(store.due_transcripts()), ["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"])
+        self.assertEqual(store.video("AAAAAAAAAAA")["transcript_attempts"], 3)  # the next failure waits longer, as before
+        store.apply({"type": "transcript", "video_id": "AAAAAAAAAAA", "status": "pending", "error": "timed out", "attempts": 4, "next_at": "2099-01-01T00:00:00Z"})
+        store.close()
+        self.assertIn("1 video queued again", self.run_cli("fetch", "--retry", "AAAAAAAAAAA").stdout)
+        self.assertIn("0 videos queued again", self.run_cli("fetch", "--retry", "AAAAAAAAAAA").stdout)
+
     def test_fetch_again_with_no_stored_captions_fetches_nothing(self):
         result = self.run_cli("fetch", "--again")
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -230,7 +230,8 @@ def cmd_fetch(args) -> int:
     ids = [mcp.parse_video_id(video) for video in args.video]
     if args.retry:
         store.resume_fetching()
-        count = sum(store.requeue(video_id) for video_id in ids) if ids else store.requeue()
+        # The ones that failed for good or had none, and the ones waiting for their next try.
+        count = sum(store.requeue(video_id) + store.bring_forward(video_id) for video_id in ids) if ids else store.requeue() + store.bring_forward()
         print(f"{count} video{'s' if count != 1 else ''} queued again")
     if args.again:
         # Without ids: every transcript that is YouTube's automatic captions, the kind a better
@@ -311,7 +312,7 @@ def main(argv=None) -> int:
     p.set_defaults(func=cmd_forget)
 
     p = sub.add_parser("fetch", help="fetch transcripts that are waiting, now")
-    p.add_argument("--retry", action="store_true", help="also try again the ones that failed or had none")
+    p.add_argument("--retry", action="store_true", help="also try again, now, the ones that failed, had none or are waiting for their next try")
     p.add_argument("--again", action="store_true", help="fetch stored transcripts once more: the videos named, or all automatic captions")
     p.add_argument("video", nargs="*", help="with --retry or --again: only these videos (ids or links)")
     p.set_defaults(func=cmd_fetch)
