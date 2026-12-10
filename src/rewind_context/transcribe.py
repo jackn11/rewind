@@ -257,9 +257,8 @@ def transcribe_video(video_id: str, op: dict, cfg: dict, workdir=None) -> dict:
     except fetch.FetchError as exc:
         if not fetch.gone(str(exc)):
             raise
-        # An age-restricted video, say: YouTube lists it but gives its audio only to a signed-in
-        # viewer ("cookies_from_browser" uses the browser's sign-in).
-        op.update(status="none", error=f"no captions; {exc}"[:300])
+        # An age-restricted video, say: YouTube lists it but gives its audio only to a signed-in viewer.
+        op.update(status="none", error=f"no captions, and the audio cannot be had: {fetch.why_gone(str(exc))}")
         return op
     segments = text.normalize_segments(segments)
     if not segments:

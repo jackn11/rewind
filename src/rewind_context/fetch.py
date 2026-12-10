@@ -41,6 +41,30 @@ def gone(message: str) -> bool:
     return not refused(message) and any(marker in message.lower() for marker in GONE)
 
 
+# The same messages in plain words, for the person and the agents who read why a video has no
+# transcript. The first that fits is used.
+PLAIN = (
+    ("confirm your age", "the video is age-restricted, and YouTube gives those only to a signed-in viewer (see the cookies_from_browser setting)"),
+    ("private video", "the video is private"),
+    ("members-only", "the video is for the channel's members only"),
+    ("join this channel", "the video is for the channel's members only"),
+    ("removed by the uploader", "the uploader removed the video"),
+    ("has been terminated", "the uploader's account was closed"),
+    ("copyright", "the video is blocked or was taken down over copyright"),
+    ("has been removed", "the video was removed"),
+    ("no longer available", "the video is no longer available"),
+)
+
+
+def why_gone(message: str) -> str:
+    low = message.lower()
+    for marker, words in PLAIN:
+        if marker in low:
+            return words
+    # What yt-dlp said, without its "ERROR: [youtube] <id>:" in front.
+    return re.sub(r"^(ERROR:\s*)?(\[[\w:+-]+\]\s*)?([\w-]{11}:\s*)?", "", message)[:240]
+
+
 class FetchError(Exception):
     """Could not fetch right now; worth trying again later."""
 
@@ -273,7 +297,7 @@ def fetch(video_id: str, cfg: dict, workdir=None) -> dict:
     except Exception as exc:  # yt-dlp raises many kinds of error; the message tells them apart
         message = " ".join(str(exc).split())
         if gone(message):
-            op.update(status="none", error=message[:300])
+            op.update(status="none", error=why_gone(message))
             return op
         raise FetchError(message[:300] or type(exc).__name__)
 

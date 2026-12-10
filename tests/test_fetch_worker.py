@@ -181,7 +181,8 @@ class Fetch(LibraryCase):
 
     def test_a_removed_video_is_final_but_a_refusal_is_tried_again(self):
         with fake_ytdlp(error="ERROR: [youtube] AAAAAAAAAAA: Private video. Sign in if you've been granted access"):
-            self.assertEqual(fetch.fetch("AAAAAAAAAAA", {})["status"], "none")
+            op = fetch.fetch("AAAAAAAAAAA", {})
+        self.assertEqual((op["status"], op["error"]), ("none", "the video is private"))
         with fake_ytdlp(error="ERROR: Sign in to confirm you're not a bot"):
             with self.assertRaises(fetch.FetchError):
                 fetch.fetch("AAAAAAAAAAA", {})
@@ -193,6 +194,18 @@ class Fetch(LibraryCase):
         self.assertTrue(fetch.refused(limited))
         self.assertTrue(fetch.refused("HTTP Error 429: Too Many Requests"))
         self.assertFalse(fetch.refused("ERROR: [youtube] AAA429AAAAA: Video unavailable"))
+
+    def test_why_a_video_cannot_be_had_is_said_in_plain_words(self):
+        for said, plain in (
+            ("ERROR: [youtube] AAAAAAAAAAA: Sign in to confirm your age. This video may be inappropriate for some users.", "the video is age-restricted, and YouTube gives those only to a signed-in viewer (see the cookies_from_browser setting)"),
+            ("ERROR: [youtube] AAAAAAAAAAA: Join this channel to get access to members-only content like this video.", "the video is for the channel's members only"),
+            ("ERROR: [youtube] AAAAAAAAAAA: Video unavailable. This video has been removed by the uploader", "the uploader removed the video"),
+            ("ERROR: [youtube] AAAAAAAAAAA: This video is no longer available because the YouTube account associated with this video has been terminated.", "the uploader's account was closed"),
+            ("ERROR: [youtube] AAAAAAAAAAA: Video unavailable. This video contains content from a label, who has blocked it on copyright grounds", "the video is blocked or was taken down over copyright"),
+            ("ERROR: [youtube] AAAAAAAAAAA: Video unavailable", "Video unavailable"),
+        ):
+            self.assertTrue(fetch.gone(said), said)
+            self.assertEqual(fetch.why_gone(said), plain)
 
     def test_an_empty_caption_file_and_a_live_stream_are_tried_again(self):
         with fake_ytdlp({**INFO, "subtitles": {"en": track()}}, caption=b""):
@@ -456,7 +469,7 @@ class Transcribing(LibraryCase):
         with fake_ytdlp(error="ERROR: [youtube] AAAAAAAAAAA: Sign in to confirm your age. This video may be inappropriate for some users."):
             done = transcribe.transcribe_video("AAAAAAAAAAA", dict(op), {"transcribe": "local"}, workdir=str(self.home))
         self.assertEqual(done["status"], "none")
-        self.assertIn("Sign in to confirm your age", done["error"])
+        self.assertEqual(done["error"], "no captions, and the audio cannot be had: the video is age-restricted, and YouTube gives those only to a signed-in viewer (see the cookies_from_browser setting)")
         with fake_ytdlp(error="ERROR: unable to download video data: timed out"):
             with self.assertRaises(fetch.FetchError):
                 transcribe.transcribe_video("AAAAAAAAAAA", dict(op), {"transcribe": "local"}, workdir=str(self.home))
