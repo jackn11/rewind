@@ -210,7 +210,8 @@ rewind config               # every setting; `rewind config NAME VALUE` changes 
 | --- | --- | --- |
 | `fetch_transcripts` | `true` | Fetch captions on this machine. |
 | `stay_minutes` | `15` | How long a run waits for something that failed and may be tried again soon. |
-| `fetch_pause_seconds` | `3` | Gap between two videos' fetches, so a long list does not look like a scraper. |
+| `fetch_pause_seconds` | `3` | Gap between two videos' fetches. |
+| `fetches_per_hour` | `240` | A long list is spread out to this many videos an hour. YouTube refuses a signed-out program for up to an hour at about 300. |
 | `languages` | `["en"]` | Caption languages to prefer when the video's own language has none. |
 | `cookies_from_browser` | none | Passed to yt-dlp (for example `"firefox"`) for videos that need your sign-in. |
 | `transcribe` | `"off"` | `"local"` or `"api"` for videos without captions. |

@@ -749,6 +749,33 @@ class Store:
         with self.db:
             return self.db.execute(sql, args).rowcount
 
+    def hold_fetching(self, minutes: float) -> None:
+        """No transcript is fetched for a while: YouTube is turning this address away. Kept in
+        the library, so that a run started in the meantime does not ask again."""
+        until = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+        with self.db:
+            self.db.execute(
+                "INSERT INTO meta (key, value) VALUES ('fetch_held_until', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (until.strftime("%Y-%m-%dT%H:%M:%SZ"),),
+            )
+
+    def resume_fetching(self) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM meta WHERE key = 'fetch_held_until'")
+
+    def fetching_held_seconds(self) -> float:
+        """How long fetching is still held off; 0 when it is not."""
+        row = self.db.execute("SELECT value FROM meta WHERE key = 'fetch_held_until'").fetchone()
+        try:
+            until = datetime.fromisoformat(row["value"].replace("Z", "+00:00"))
+        except (TypeError, AttributeError, ValueError):
+            return 0.0
+        return max(0.0, (until - datetime.now(timezone.utc)).total_seconds())
+
+    def transcripts_waiting(self) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM videos WHERE transcript_status = 'pending'").fetchone()[0]
+
     # ---- outbox ---------------------------------------------------------------------------
 
     def outbox(self, limit: int = 200) -> list:

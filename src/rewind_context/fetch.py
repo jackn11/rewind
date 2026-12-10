@@ -23,6 +23,17 @@ GONE = (
 )
 
 
+# How YouTube words it when it has had enough of this address for a while. It can say "Video
+# unavailable" in the same breath, so these are looked for before the marks above.
+REFUSED = ("too many requests", "rate-limit", "rate limit", "try again later", "not a bot", "captcha")
+
+
+def refused(message: str) -> bool:
+    """Whether YouTube is turning this address away, whatever the video."""
+    message = message.lower()
+    return any(marker in message for marker in REFUSED)
+
+
 class FetchError(Exception):
     """Could not fetch right now; worth trying again later."""
 
@@ -226,7 +237,7 @@ def fetch(video_id: str, cfg: dict, workdir=None) -> dict:
         raise
     except Exception as exc:  # yt-dlp raises many kinds of error; the message tells them apart
         message = " ".join(str(exc).split())
-        if any(marker in message.lower() for marker in GONE):
+        if not refused(message) and any(marker in message.lower() for marker in GONE):
             op.update(status="none", error=message[:300])
             return op
         raise FetchError(message[:300] or type(exc).__name__)

@@ -155,6 +155,14 @@ class Fetch(LibraryCase):
         with fake_ytdlp(error="ERROR: Sign in to confirm you're not a bot"):
             with self.assertRaises(fetch.FetchError):
                 fetch.fetch("AAAAAAAAAAA", {})
+        # A refusal that also says the video is unavailable is still a refusal.
+        limited = "ERROR: [youtube] AAAAAAAAAAA: Video unavailable. This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour."
+        with fake_ytdlp(error=limited):
+            with self.assertRaises(fetch.FetchError):
+                fetch.fetch("AAAAAAAAAAA", {})
+        self.assertTrue(fetch.refused(limited))
+        self.assertTrue(fetch.refused("HTTP Error 429: Too Many Requests"))
+        self.assertFalse(fetch.refused("ERROR: [youtube] AAA429AAAAA: Video unavailable"))
 
     def test_an_empty_caption_file_and_a_live_stream_are_tried_again(self):
         with fake_ytdlp({**INFO, "subtitles": {"en": track()}}, caption=b""):
@@ -169,7 +177,6 @@ class Worker(LibraryCase):
     def setUp(self):
         super().setUp()
         self.configure(fetch_pause_seconds=0)
-        worker._last_fetch[0] = 0.0
 
     def test_a_gap_is_left_between_two_videos(self):
         self.configure(fetch_pause_seconds=0.4)
@@ -181,6 +188,68 @@ class Worker(LibraryCase):
             took = time.monotonic() - started
         self.assertGreaterEqual(took, 0.4)
         self.assertLess(took, 3)
+
+    def test_a_few_videos_go_one_after_the_other_and_a_long_list_is_spread_out(self):
+        clock = [1000.0]
+        with mock.patch.object(worker.time, "monotonic", lambda: clock[0]):
+            allowance = worker._Allowance(3)
+            waits = []
+            for _ in range(6):
+                waits.append(allowance.wait(15))
+                clock[0] += waits[-1]
+                allowance.wait(15)
+                allowance.take()
+            self.assertEqual([round(wait) for wait in waits], [0, 0, 0, 15, 15, 15])
+            clock[0] += 3600  # an hour with nothing to fetch: three may go at once again, not more
+            waits = []
+            for _ in range(4):
+                waits.append(allowance.wait(15))
+                clock[0] += waits[-1]
+                allowance.wait(15)
+                allowance.take()
+            self.assertEqual([round(wait) for wait in waits], [0, 0, 0, 15])
+
+    def test_a_long_list_waits_between_videos(self):
+        self.configure(fetch_pause_seconds=0, fetches_per_hour=3600 * 5)  # one every 0.2 s
+        for index in range(4):
+            self.store.apply(watch(f"AAAAAAAAAA{index}", session=f"s{index}"))
+        with mock.patch.object(worker, "_allowance", worker._Allowance(2)), fake_ytdlp({**INFO, "automatic_captions": {"en": track()}}):
+            started = time.monotonic()
+            self.assertEqual(worker.fetch_due(self.store, paths.load_config()), 4)
+            took = time.monotonic() - started
+        self.assertGreaterEqual(took, 0.3)
+        self.assertLess(took, 3)
+
+    def test_fetching_stops_for_a_while_when_youtube_refuses(self):
+        for index in range(5):
+            self.store.apply(watch(f"AAAAAAAAAA{index}", session=f"s{index}"))
+        cfg = paths.load_config()
+        with fake_ytdlp(error="ERROR: [youtube] AAAAAAAAAA0: Video unavailable. This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour."):
+            self.assertEqual(worker.fetch_due(self.store, cfg), 3)
+        attempts = sorted(self.store.video(f"AAAAAAAAAA{index}")["transcript_attempts"] for index in range(5))
+        self.assertEqual(attempts, [0, 0, 1, 1, 1])  # two were not asked for at all
+        self.assertGreater(self.store.fetching_held_seconds(), 3000)
+        self.assertIn("refused 3 videos in a row", paths.log_path().read_text())
+        with fake_ytdlp({**INFO, "automatic_captions": {"en": track()}}):
+            # Held: nothing is asked for, and a run does not stay around for it.
+            self.assertEqual(worker.fetch_due(self.store, cfg), 0)
+            self.configure(stay_minutes=1)
+            started = time.monotonic()
+            worker.run()
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertEqual(self.store.stats()["with_transcript"], 0)
+            # Over, or lifted by hand: the two that were never tried are fetched.
+            self.store.resume_fetching()
+            self.assertEqual(self.store.fetching_held_seconds(), 0)
+            self.assertEqual(worker.fetch_due(self.store, paths.load_config()), 2)
+        self.assertEqual(self.store.stats()["with_transcript"], 2)
+
+    def test_a_video_that_fails_by_itself_does_not_stop_the_rest(self):
+        for index in range(5):
+            self.store.apply(watch(f"AAAAAAAAAA{index}", session=f"s{index}"))
+        with fake_ytdlp(error="ERROR: unable to download video data: timed out"):
+            self.assertEqual(worker.fetch_due(self.store, paths.load_config()), 5)
+        self.assertEqual(self.store.fetching_held_seconds(), 0)
 
     def test_fetching_again_replaces_what_is_stored(self):
         self.store.apply(watch("AAAAAAAAAAA", session="a"))

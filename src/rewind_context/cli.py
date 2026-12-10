@@ -95,6 +95,7 @@ def cmd_status(args) -> int:
     cfg = paths.load_config()
     store = _store()
     stats = store.stats()
+    held = store.fetching_held_seconds()
     store.close()
     if args.json:
         print(json.dumps({"version": __version__, "home": str(paths.home()), **stats}, indent=2))
@@ -112,7 +113,10 @@ def cmd_status(args) -> int:
         browsers = "not supported on this system"
     print(f"Browsers:     {browsers}")
     if cfg.get("fetch_transcripts", True):
-        print(f"Captions:     {'yt-dlp ready' if fetch.have_ytdlp() else 'yt-dlp is MISSING (pip install yt-dlp)'}")
+        if held:
+            print(f"Captions:     YouTube is refusing this address; trying again in {max(1, round(held / 60))} min (now: rewind fetch --retry)")
+        else:
+            print(f"Captions:     {'yt-dlp ready' if fetch.have_ytdlp() else 'yt-dlp is MISSING (pip install yt-dlp)'}")
     else:
         print("Captions:     not fetched on this machine (fetch_transcripts is off)")
     print(f"No captions:  transcribe = {cfg.get('transcribe') or 'off'}")
@@ -225,6 +229,7 @@ def cmd_fetch(args) -> int:
     store = _store()
     ids = [mcp.parse_video_id(video) for video in args.video]
     if args.retry:
+        store.resume_fetching()
         count = sum(store.requeue(video_id) for video_id in ids) if ids else store.requeue()
         print(f"{count} video{'s' if count != 1 else ''} queued again")
     if args.again:

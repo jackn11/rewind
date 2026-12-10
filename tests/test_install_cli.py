@@ -84,6 +84,18 @@ class Install(unittest.TestCase):
         self.assertIn("forgot BBBBBBBBBBB", self.run_cli("forget", "BBBBBBBBBBB").stdout)
         self.assertEqual(len(self.run_cli("list", "--saved").stdout.splitlines()), 1)
 
+    def test_status_says_when_youtube_is_refusing_and_a_retry_lifts_it(self):
+        from rewind_context.store import Store
+
+        self.run_cli("config", "stay_minutes", "0")
+        store = Store(self.home / "library" / "rewind.db")
+        store.hold_fetching(60)
+        store.close()
+        self.assertRegex(self.run_cli("status").stdout, r"Captions:\s+YouTube is refusing this address; trying again in (59|60) min")
+        result = self.run_cli("fetch", "--retry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("refusing", self.run_cli("status").stdout)
+
     def test_fetch_again_with_no_stored_captions_fetches_nothing(self):
         result = self.run_cli("fetch", "--again")
         self.assertEqual(result.returncode, 0, result.stderr)

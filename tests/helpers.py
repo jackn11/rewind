@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from rewind_context import paths  # noqa: E402
+from rewind_context import paths, worker  # noqa: E402
 from rewind_context.store import Store  # noqa: E402
 
 
@@ -62,6 +62,9 @@ class LibraryCase(unittest.TestCase):
         os.environ["REWIND_HOME"] = self._tmp.name
         self.home = Path(self._tmp.name)
         self.store = Store()
+        # What the worker remembers between two fetches belongs to one test.
+        worker._last_fetch[0] = 0.0
+        worker._allowance.reset()
 
     def tearDown(self):
         self.store.close()

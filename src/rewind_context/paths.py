@@ -12,8 +12,10 @@ DEFAULTS = {
     "fetch_transcripts": True,
     # How long a run waits around for something that failed and may be tried again soon.
     "stay_minutes": 15,
-    # Seconds to leave between two videos' fetches.
+    # Seconds to leave between two videos' fetches, and how many videos a long list is spread
+    # to in an hour (YouTube refuses a signed-out program at about 300). 0: no such limit.
     "fetch_pause_seconds": 3,
+    "fetches_per_hour": 240,
     # Preferred caption languages when a video's own language has none.
     "languages": ["en"],
     # Passed to yt-dlp as --cookies-from-browser when set, for example "firefox".

@@ -48,19 +48,69 @@ def _lock():
 
 _last_fetch = [0.0]
 
+# YouTube refuses a signed-out program for up to an hour once it has asked for about 300 videos
+# in an hour (yt-dlp's figures). A few videos are fetched one after the other; a longer list, a
+# Watch Later list on its first reading say, is spread out to "fetches_per_hour".
+QUICK_FETCHES = 20
+
+
+class _Allowance:
+    """How many fetches may still go one after the other. One comes back every `every` seconds."""
+
+    def __init__(self, most: int):
+        self.most = most
+        self.reset()
+
+    def reset(self) -> None:
+        self.left = float(self.most)
+        self.at = None
+
+    def wait(self, every: float) -> float:
+        """Seconds until the next fetch may start."""
+        now = time.monotonic()
+        if self.at is not None:
+            self.left = min(float(self.most), self.left + (now - self.at) / every)
+        self.at = now
+        return 0.0 if self.left >= 1 - 1e-6 else (1 - self.left) * every
+
+    def take(self) -> None:
+        self.left -= 1
+
+
+_allowance = _Allowance(QUICK_FETCHES)
+
 
 def _pace(cfg: dict) -> None:
-    """Leave a gap between two videos' fetches. A burst of them (the first read of a month of
-    history, say) would otherwise look like a scraper to YouTube, which then refuses for a while."""
+    """Leave a gap between two videos' fetches, and a longer one once many have been fetched in
+    a row. A burst of them (the first read of a month of history, say) would otherwise look like
+    a scraper to YouTube, which then refuses for a while."""
     pause = float(cfg.get("fetch_pause_seconds") or 0)
-    wait = _last_fetch[0] + pause - time.monotonic()
-    if _last_fetch[0] and wait > 0:
+    wait = _last_fetch[0] + pause - time.monotonic() if _last_fetch[0] else 0.0
+    per_hour = float(cfg.get("fetches_per_hour") or 0)
+    if per_hour > 0:
+        wait = max(wait, _allowance.wait(3600 / per_hour))
+    if wait > 0:
         time.sleep(wait)
+    if per_hour > 0:
+        _allowance.wait(3600 / per_hour)  # counts the time just waited
+        _allowance.take()
+
+
+REFUSALS_BEFORE_STOPPING = 3
+HOLD_MINUTES = 60
+_said_held = [False]
 
 
 def fetch_due(store: Store, cfg: dict, limit: int = 20, verbose: bool = False) -> int:
     done = 0
+    held = store.fetching_held_seconds()
+    if held:
+        if verbose and not _said_held[0]:
+            _said_held[0] = True
+            print(f"YouTube is refusing this address: transcripts wait another {max(1, round(held / 60))} min (rewind fetch --retry tries now)", file=sys.stderr)
+        return 0
     forwarding = bool(cfg.get("forward_command"))
+    refused_in_a_row = 0
     for video_id in store.due_transcripts(limit):
         _pace(cfg)
         started = time.time()
@@ -79,10 +129,16 @@ def fetch_due(store: Store, cfg: dict, limit: int = 20, verbose: bool = False) -
             print(message, file=sys.stderr)
         _last_fetch[0] = time.monotonic()
         done += 1
+        refused_in_a_row = refused_in_a_row + 1 if op["status"] in ("pending", "error") and fetch.refused(op.get("error") or "") else 0
+        if refused_in_a_row >= REFUSALS_BEFORE_STOPPING:
+            # Asking for the rest would only add to it: they wait, untried, until the hold is over.
+            store.hold_fetching(HOLD_MINUTES)
+            message = f"YouTube refused {REFUSALS_BEFORE_STOPPING} videos in a row: no transcripts are fetched for {HOLD_MINUTES} minutes"
+            log(message)
+            if verbose:
+                print(message, file=sys.stderr)
+            break
     return done
-
-
-REFUSALS_BEFORE_STOPPING = 3
 
 
 def fetch_again(store: Store, cfg: dict, video_ids, verbose: bool = False) -> dict:
@@ -280,9 +336,14 @@ def _until_something_is_due(store: Store, cfg: dict):
     """Seconds until something that failed can be tried again; None when nothing is waiting."""
     waits = []
     if cfg.get("fetch_transcripts", True):
-        retry = store.seconds_to_next_retry()
-        if retry is not None:
-            waits.append(retry)
+        held = store.fetching_held_seconds()
+        if held:
+            if store.transcripts_waiting():
+                waits.append(held)
+        else:
+            retry = store.seconds_to_next_retry()
+            if retry is not None:
+                waits.append(retry)
     if cfg.get("forward_command") and store.outbox_size():
         waits.append(60.0)
     return min(waits) if waits else None
