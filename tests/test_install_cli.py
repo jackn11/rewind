@@ -1,0 +1,84 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from helpers import ROOT
+
+
+class Install(unittest.TestCase):
+    """Runs the real command with HOME pointed at an empty folder."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.env = {**os.environ, "HOME": str(self.home), "REWIND_HOME": str(self.home / "library"), "PYTHONPATH": str(ROOT / "src"), "XDG_CONFIG_HOME": str(self.home / ".config")}
+
+    def run_cli(self, *args, stdin=None):
+        return subprocess.run([sys.executable, "-m", "rewind_context", *args], capture_output=True, text=True, env=self.env, input=stdin, timeout=60)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "paths below are the Linux ones")
+    def test_install_writes_a_manifest_per_browser_and_a_working_launcher(self):
+        (self.home / ".mozilla").mkdir()
+        result = self.run_cli("install", "--chrome-id", "abcdefghijklmnopabcdefghijklmnop", "--browser", "firefox", "--browser", "chrome")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        firefox = json.loads((self.home / ".mozilla/native-messaging-hosts/rewind_host.json").read_text())
+        chrome = json.loads((self.home / ".config/google-chrome/NativeMessagingHosts/rewind_host.json").read_text())
+        self.assertEqual((firefox["name"], firefox["type"], firefox["allowed_extensions"]), ("rewind_host", "stdio", ["rewind@rewind-context"]))
+        self.assertEqual(chrome["allowed_origins"], ["chrome-extension://oenikkjmheadcfikocadbmhebghejcdo/", "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"])
+        self.assertNotIn("allowed_origins", firefox)
+        launcher = Path(firefox["path"])
+        self.assertTrue(os.access(launcher, os.X_OK))
+        # The launcher must work from a bare environment, as a browser starts it.
+        import struct
+        body = json.dumps({"type": "status"}).encode()
+        bare = {"HOME": str(self.home), "REWIND_HOME": self.env["REWIND_HOME"], "PATH": "/usr/bin:/bin"}
+        reply = subprocess.run([str(launcher), "x"], input=struct.pack("=I", len(body)) + body, capture_output=True, env=bare, timeout=60)
+        self.assertEqual(json.loads(reply.stdout[4:])["ok"], True, reply.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "paths below are the Linux ones")
+    def test_only_browsers_that_are_there_get_a_manifest_and_uninstall_removes_them(self):
+        (self.home / ".mozilla/firefox").mkdir(parents=True)
+        (self.home / ".mozilla/firefox/profiles.ini").write_text("[Profile0]\n")
+        # Another program's manifest folder for a browser that was never run is not that browser.
+        (self.home / ".config/google-chrome/NativeMessagingHosts").mkdir(parents=True)
+        self.assertIn("firefox:", self.run_cli("install").stdout)
+        self.assertFalse((self.home / ".config/google-chrome/NativeMessagingHosts/rewind_host.json").exists())
+        self.assertIn("firefox", self.run_cli("status").stdout)
+        self.run_cli("uninstall")
+        self.assertFalse((self.home / ".mozilla/native-messaging-hosts/rewind_host.json").exists())
+        self.assertIn("none (run: rewind install)", self.run_cli("status").stdout)
+
+    def test_the_command_line_reads_the_library(self):
+        watch = {"type": "watch", "video": {"id": "AAAAAAAAAAA", "title": "Baking bread", "channel": "Kitchen", "duration": 600}, "session": {"id": "s1", "ranges": [[0, 45]]}}
+        text = {"type": "transcript", "video_id": "AAAAAAAAAAA", "status": "ok", "lang": "en", "kind": "auto", "segments": [[0, 5, "Knead the dough for ten minutes."]]}
+        result = self.run_cli("ingest", stdin=json.dumps(watch) + "\n" + json.dumps(text) + "\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Baking bread", self.run_cli("list").stdout)
+        self.assertIn("id: AAAAAAAAAAA", self.run_cli("search", "knead", "dough").stdout)
+        self.assertIn("[0:00] Knead the dough for ten minutes.", self.run_cli("show", "AAAAAAAAAAA").stdout)
+        self.assertEqual(json.loads(self.run_cli("status", "--json").stdout)["with_transcript"], 1)
+        self.assertIn("forgot AAAAAAAAAAA", self.run_cli("forget", "https://youtu.be/AAAAAAAAAAA").stdout)
+        self.assertEqual(self.run_cli("list").stdout, "")
+
+    def test_fetch_again_with_no_stored_captions_fetches_nothing(self):
+        result = self.run_cli("fetch", "--again")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fetching 0 stored transcripts again", result.stderr)
+        self.assertIn("0 replaced", result.stdout)
+
+    def test_settings(self):
+        self.assertEqual(self.run_cli("config", "transcribe", "local").stdout.strip(), 'transcribe = "local"')
+        self.assertEqual(self.run_cli("config", "transcribe").stdout.strip(), '"local"')
+        self.assertEqual(self.run_cli("config", "forward_command", '["ssh", "box", "rewind", "ingest"]').returncode, 0)
+        stored = json.loads((self.home / "library" / "config.json").read_text())
+        self.assertEqual(stored, {"transcribe": "local", "forward_command": ["ssh", "box", "rewind", "ingest"]})
+        self.assertEqual(self.run_cli("config", "no_such_setting", "1").returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

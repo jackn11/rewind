@@ -1,0 +1,426 @@
+import io
+import json
+import os
+import sys
+import time
+import types
+import unittest
+import wave
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+from unittest import mock
+
+from helpers import ROOT, LibraryCase, transcript, watch
+from rewind_context import fetch, paths, transcribe, worker
+from rewind_context.store import Store
+
+JSON3 = json.dumps({"events": [{"tStartMs": 0, "dDurationMs": 4000, "segs": [{"utf8": "Welcome to the talk."}]}, {"tStartMs": 4000, "dDurationMs": 4000, "segs": [{"utf8": "Today: sourdough."}]}]}).encode()
+
+
+def track(url="https://captions.test/track"):
+    return [{"ext": "vtt", "url": url + ".vtt"}, {"ext": "json3", "url": url}]
+
+
+def fake_ytdlp(info=None, error=None, caption=JSON3):
+    """A stand-in for the yt_dlp module: no network, answers from the arguments."""
+    module = types.ModuleType("yt_dlp")
+
+    class YoutubeDL:
+        last_options = None
+
+        def __init__(self, options):
+            YoutubeDL.last_options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download=False):
+            if error:
+                raise RuntimeError(error)
+            if download:
+                target = YoutubeDL.last_options["outtmpl"].replace("%(ext)s", "m4a")
+                Path(target).write_bytes(b"not really audio")
+            return dict(info or {})
+
+        def urlopen(self, url):
+            return io.BytesIO(caption)
+
+    module.YoutubeDL = YoutubeDL
+    return mock.patch.dict(sys.modules, {"yt_dlp": module})
+
+
+INFO = {
+    "title": "Sourdough from scratch", "channel": "Kitchen", "channel_id": "UC123", "duration": 900,
+    "description": "Flour, water, time.", "upload_date": "20250102", "language": "en", "live_status": "not_live",
+}
+
+
+class PickTrack(unittest.TestCase):
+    def pick(self, **info):
+        found = fetch.pick_track(info, ["en"])
+        return found[:2] if found else None
+
+    def test_uploader_captions_in_the_spoken_language_come_first(self):
+        self.assertEqual(self.pick(language="en", subtitles={"en": track(), "de": track()}, automatic_captions={"en": track(), "en-orig": track()}), ("manual", "en"))
+        self.assertEqual(self.pick(language="en-US", subtitles={"en-GB": track()}, automatic_captions={"en": track()}), ("manual", "en-GB"))
+
+    def test_then_automatic_captions_of_what_was_said(self):
+        self.assertEqual(self.pick(language="de", subtitles={"en": track()}, automatic_captions={"de-orig": track(), "en": track(), "de": track()}), ("auto", "de"))
+        self.assertEqual(self.pick(language="en", automatic_captions={"en": track(), "fr": track()}), ("auto", "en"))
+
+    def test_then_captions_in_a_preferred_language_then_any(self):
+        self.assertEqual(self.pick(subtitles={"de": track(), "en": track()}), ("manual", "en"))
+        self.assertEqual(self.pick(subtitles={"ja": track()}, automatic_captions={"en": track()}), ("manual", "ja"))
+
+    def test_a_machine_translation_is_the_last_resort(self):
+        self.assertEqual(self.pick(automatic_captions={"en": track(), "fr": track()}), ("auto", "en"))
+
+    def test_live_chat_and_tracks_without_the_needed_format_do_not_count(self):
+        self.assertIsNone(self.pick(subtitles={"live_chat": track(), "en": [{"ext": "vtt", "url": "x"}]}))
+        self.assertIsNone(self.pick())
+
+    # A video with dubbed audio tracks, as YouTube answers for one: automatic captions "of the audio"
+    # for every dub, marked the same way as the original's, beside the machine translations.
+    DUBS = ["ar", "bn", "de-DE", "en", "es-US", "fr-FR", "hi", "id", "it", "pa", "pl", "pt-BR", "ru", "te"]
+
+    def dubbed(self, *marked):
+        auto = {f"{lang}-orig": track(f"https://captions.test/said-in-{lang}") for lang in marked}
+        auto.update({lang: track(f"https://captions.test/translated-to-{lang}") for lang in ("ar", "bn", "de", "en", "es", "fr")})
+        return auto
+
+    def test_a_dubbed_video_gets_the_captions_of_its_own_language(self):
+        found = fetch.pick_track({"language": "en-US", "automatic_captions": self.dubbed(*self.DUBS)}, ["en"])
+        self.assertEqual(found, ("auto", "en", "https://captions.test/said-in-en"))
+        found = fetch.pick_track({"language": "de-DE", "automatic_captions": self.dubbed(*self.DUBS)}, ["en"])
+        self.assertEqual(found, ("auto", "de-DE", "https://captions.test/said-in-de-DE"))
+        found = fetch.pick_track({"language": "pt", "automatic_captions": self.dubbed(*self.DUBS)}, ["en"])
+        self.assertEqual(found, ("auto", "pt-BR", "https://captions.test/said-in-pt-BR"))
+
+    def test_without_a_stated_language_the_original_audio_track_tells(self):
+        formats = [
+            {"acodec": "opus", "language": "de-DE", "language_preference": -1},
+            {"acodec": "opus", "language": "hi", "language_preference": -1},
+            {"acodec": "opus", "language": "en-US", "language_preference": 10},
+            {"acodec": "none", "vcodec": "vp9"},
+        ]
+        found = fetch.pick_track({"formats": formats, "automatic_captions": self.dubbed(*self.DUBS)}, ["de"])
+        self.assertEqual(found, ("auto", "en", "https://captions.test/said-in-en"))
+        self.assertEqual(fetch.spoken_language({"formats": formats[:2]}), "")  # two dubs, no original among them
+
+    def test_dubs_with_no_known_original_never_go_by_the_first_name(self):
+        found = fetch.pick_track({"automatic_captions": self.dubbed(*self.DUBS)}, ["en"])
+        self.assertEqual(found, ("auto", "en", "https://captions.test/said-in-en"))
+        found = fetch.pick_track({"automatic_captions": self.dubbed(*self.DUBS)}, ["nl", "ru"])
+        self.assertEqual(found, ("auto", "ru", "https://captions.test/said-in-ru"))
+        # None of the dubs is in a preferred language: a translation into one, not the Arabic dub.
+        found = fetch.pick_track({"automatic_captions": self.dubbed("ar", "bn", "de-DE")}, ["en"])
+        self.assertEqual(found, ("auto", "en", "https://captions.test/translated-to-en"))
+        self.assertIsNone(fetch.pick_track({"automatic_captions": {"ar-orig": track(), "bn-orig": track()}}, ["en"]))
+
+    def test_a_video_in_another_language_keeps_its_own_captions(self):
+        self.assertEqual(self.pick(language="iw", automatic_captions={"iw-orig": track(), "iw": track(), "en": track()}), ("auto", "iw"))
+        self.assertEqual(self.pick(automatic_captions={"iw-orig": track(), "en": track()}), ("auto", "iw"))
+        # The same language under its newer code.
+        self.assertEqual(self.pick(language="he", automatic_captions=self.dubbed("ar", "en", "iw")), ("auto", "iw"))
+
+    def test_a_tracks_own_name_is_not_part_of_the_language(self):
+        self.assertEqual(self.pick(language="en", subtitles={"en-aB3dE5fG7hI": track()}), ("manual", "en"))
+        for key, language in (("en-GB", "en-GB"), ("zh-Hans", "zh-Hans"), ("es-419", "es-419"), ("pt-BR-orig", "pt-BR"), ("en-US-aB3dE5fG7hI", "en-US")):
+            self.assertEqual(fetch._language(key), language)
+
+
+class Fetch(LibraryCase):
+    def test_captions_become_a_transcript_with_the_video_details(self):
+        with fake_ytdlp({**INFO, "subtitles": {"en": track()}}):
+            op = fetch.fetch("AAAAAAAAAAA", paths.load_config())
+        self.assertEqual((op["status"], op["kind"], op["lang"], op["source"]), ("ok", "manual", "en", "youtube-captions"))
+        self.assertEqual(op["segments"][1], [4.0, 4.0, "Today: sourdough."])
+        self.assertEqual(op["meta"]["published"], "2025-01-02")
+        self.store.apply(op)
+        self.assertEqual(self.store.video("AAAAAAAAAAA")["title"], "Sourdough from scratch")
+
+    def test_no_captions_and_no_transcribing_is_a_final_none(self):
+        with fake_ytdlp(INFO):
+            op = fetch.fetch("AAAAAAAAAAA", paths.load_config())
+        self.assertEqual((op["status"], op["error"]), ("none", "the video has no captions"))
+        self.assertEqual(op["meta"]["title"], "Sourdough from scratch")
+
+    def test_a_removed_video_is_final_but_a_refusal_is_tried_again(self):
+        with fake_ytdlp(error="ERROR: [youtube] AAAAAAAAAAA: Private video. Sign in if you've been granted access"):
+            self.assertEqual(fetch.fetch("AAAAAAAAAAA", {})["status"], "none")
+        with fake_ytdlp(error="ERROR: Sign in to confirm you're not a bot"):
+            with self.assertRaises(fetch.FetchError):
+                fetch.fetch("AAAAAAAAAAA", {})
+
+    def test_an_empty_caption_file_and_a_live_stream_are_tried_again(self):
+        with fake_ytdlp({**INFO, "subtitles": {"en": track()}}, caption=b""):
+            with self.assertRaises(fetch.FetchError):
+                fetch.fetch("AAAAAAAAAAA", {})
+        with fake_ytdlp({**INFO, "live_status": "is_live"}):
+            with self.assertRaises(fetch.FetchError):
+                fetch.fetch("AAAAAAAAAAA", {})
+
+
+class Worker(LibraryCase):
+    def setUp(self):
+        super().setUp()
+        self.configure(fetch_pause_seconds=0)
+        worker._last_fetch[0] = 0.0
+
+    def test_a_gap_is_left_between_two_videos(self):
+        self.configure(fetch_pause_seconds=0.4)
+        self.store.apply(watch("AAAAAAAAAAA", session="a"))
+        self.store.apply(watch("BBBBBBBBBBB", session="b"))
+        with fake_ytdlp({**INFO, "automatic_captions": {"en": track()}}):
+            started = time.monotonic()
+            self.assertEqual(worker.fetch_due(self.store, paths.load_config()), 2)
+            took = time.monotonic() - started
+        self.assertGreaterEqual(took, 0.4)
+        self.assertLess(took, 3)
+
+    def test_fetching_again_replaces_what_is_stored(self):
+        self.store.apply(watch("AAAAAAAAAAA", session="a"))
+        self.store.apply(watch("BBBBBBBBBBB", session="b"))
+        self.store.apply(transcript("AAAAAAAAAAA", lang="ar", kind="auto"))
+        self.store.apply(transcript("BBBBBBBBBBB", lang="en", kind="manual"))
+        self.assertEqual(self.store.stored_captions("auto"), ["AAAAAAAAAAA"])
+        with fake_ytdlp({**INFO, "language": "en-US", "automatic_captions": {"ar-orig": track(), "en-orig": track()}}):
+            counts = worker.fetch_again(self.store, paths.load_config(), self.store.stored_captions("auto"))
+        self.assertEqual(counts, {"replaced": 1, "language_changed": 1, "kept": 0, "not_tried": 0})
+        video = self.store.video("AAAAAAAAAAA")
+        self.assertEqual((video["transcript_status"], video["transcript_kind"], video["transcript_lang"]), ("ok", "auto", "en"))
+        self.assertEqual(self.store.segments("AAAAAAAAAAA")[0][2], "Welcome to the talk.")
+        self.assertEqual(self.store.segments("BBBBBBBBBBB")[0][2], "Bread needs flour, water, salt and yeast.")
+
+    def test_fetching_again_keeps_what_is_stored_when_the_new_attempt_fails(self):
+        self.store.apply(watch())
+        self.store.apply(transcript(kind="auto"))
+        with fake_ytdlp(error="ERROR: Sign in to confirm you're not a bot"):
+            first = worker.fetch_again(self.store, paths.load_config(), ["AAAAAAAAAAA", "CCCCCCCCCCC"])
+        with fake_ytdlp(INFO):  # no captions any more, and no transcribing
+            second = worker.fetch_again(self.store, paths.load_config(), ["AAAAAAAAAAA"])
+        self.assertEqual((first, second), ({"replaced": 0, "language_changed": 0, "kept": 1, "not_tried": 0},) * 2)
+        video = self.store.video("AAAAAAAAAAA")
+        self.assertEqual((video["transcript_status"], video["transcript_attempts"]), ("ok", 0))
+        self.assertEqual(self.store.segments("AAAAAAAAAAA")[0][2], "Bread needs flour, water, salt and yeast.")
+        self.assertEqual(self.store.count(), 1)
+
+    def test_fetching_again_stops_when_youtube_keeps_refusing(self):
+        ids = [letter * 11 for letter in "ABCDEFG"]
+        for number, video_id in enumerate(ids):
+            self.store.apply(watch(video_id, session=f"s{number}"))
+            self.store.apply(transcript(video_id, kind="auto"))
+        asked = []
+
+        def refusing(video_id, cfg, workdir=None):
+            asked.append(video_id)
+            raise fetch.FetchError("HTTP Error 429: Too Many Requests")
+
+        with mock.patch.object(worker.fetch, "fetch", refusing):
+            counts = worker.fetch_again(self.store, paths.load_config(), ids)
+        self.assertEqual(asked, ids[:3])
+        self.assertEqual(counts, {"replaced": 0, "language_changed": 0, "kept": 3, "not_tried": 4})
+        self.assertEqual(self.store.stats()["with_transcript"], 7)
+
+    def test_what_was_fetched_again_goes_to_the_other_machine(self):
+        self.store.apply(watch())
+        self.store.apply(transcript(lang="bn", kind="auto"))
+        received = self.home / "received.jsonl"
+        self.configure(forward_command=[sys.executable, "-c", f"import sys; open({str(received)!r}, 'a').write(sys.stdin.read())"])
+        with fake_ytdlp({**INFO, "language": "en", "automatic_captions": {"bn-orig": track(), "en-orig": track()}}):
+            worker.fetch_again(self.store, paths.load_config(), ["AAAAAAAAAAA"])
+        worker.forward(self.store, paths.load_config())
+        sent = [json.loads(line) for line in received.read_text().splitlines()]
+        self.assertEqual([(op["type"], op["video_id"], op["lang"]) for op in sent], [("transcript", "AAAAAAAAAAA", "en")])
+
+    def test_a_run_waits_for_a_retry_that_is_due_soon(self):
+        # The network is gone for the first attempt and back for the second.
+        self.configure(fetch_pause_seconds=0, stay_minutes=1)
+        self.store.apply(watch())
+        attempts = []
+
+        def flaky(video_id, cfg, workdir=None):
+            attempts.append(video_id)
+            if len(attempts) == 1:
+                raise RuntimeError("Failed to resolve 'www.youtube.com'")
+            return {"type": "transcript", "video_id": video_id, "status": "ok", "kind": "auto", "lang": "en", "source": "youtube-captions", "segments": [[0.0, 4.0, "Back online."]], "meta": {}}
+
+        from rewind_context import store as store_module
+
+        with mock.patch.object(worker.fetch, "fetch", flaky), mock.patch.object(store_module, "RETRY_MINUTES", [0.005, 60]):
+            started = time.monotonic()
+            worker.run()
+            took = time.monotonic() - started
+        self.assertEqual(len(attempts), 2)
+        self.assertLess(took, 10)
+        from rewind_context.store import Store
+
+        self.assertEqual(Store().video("AAAAAAAAAAA")["transcript_status"], "ok")
+
+    def test_a_run_does_not_wait_for_a_retry_that_is_far_off(self):
+        self.configure(fetch_pause_seconds=0, stay_minutes=1)
+        self.store.apply(watch())
+        with fake_ytdlp(error="HTTP Error 429: Too Many Requests"):
+            started = time.monotonic()
+            worker.run()
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.store.video("AAAAAAAAAAA")["transcript_attempts"], 1)
+
+    def test_due_videos_get_their_transcripts(self):
+        self.store.apply(watch())
+        with fake_ytdlp({**INFO, "automatic_captions": {"en": track()}}):
+            self.assertEqual(worker.fetch_due(self.store, paths.load_config()), 1)
+        video = self.store.video("AAAAAAAAAAA")
+        self.assertEqual((video["transcript_status"], video["transcript_kind"]), ("ok", "auto"))
+        self.assertEqual(self.store.due_transcripts(), [])
+        self.assertIn("transcript AAAAAAAAAAA: ok", paths.log_path().read_text())
+
+    def test_a_failure_is_recorded_and_retried_later_not_at_once(self):
+        self.store.apply(watch())
+        with fake_ytdlp(error="HTTP Error 429: Too Many Requests"):
+            worker.fetch_due(self.store, paths.load_config())
+            self.assertEqual(worker.fetch_due(self.store, paths.load_config()), 0)
+        video = self.store.video("AAAAAAAAAAA")
+        self.assertEqual((video["transcript_status"], video["transcript_attempts"]), ("pending", 1))
+        self.assertIn("429", video["transcript_error"])
+
+    def test_forwarding_copies_the_library_to_another_one(self):
+        other = self.home / "other"
+        command = [sys.executable, "-c", f"import os, sys; os.environ['REWIND_HOME'] = {str(other)!r}; sys.path.insert(0, {str(ROOT / 'src')!r}); from rewind_context.cli import main; main(['ingest'])"]
+        self.configure(forward_command=command)
+        cfg = paths.load_config()
+        self.store.apply(watch(title="Baking bread", channel="Kitchen"), queue=True)
+        self.store.apply(transcript(), queue=True)
+        self.store.apply(watch("BBBBBBBBBBB", session="s2"), queue=True)
+        self.store.apply({"type": "forget", "video_id": "BBBBBBBBBBB"}, queue=True)
+        self.assertEqual(worker.forward(self.store, cfg), 4)
+        self.assertEqual(self.store.outbox_size(), 0)
+        copy = Store(other / "rewind.db")
+        self.assertEqual([v["id"] for v in copy.list()], ["AAAAAAAAAAA"])
+        self.assertEqual(copy.search("knead dough")[0]["title"], "Baking bread")
+        self.assertEqual(copy.video("AAAAAAAAAAA")["watched_seconds"], 40.0)
+        copy.close()
+
+    def test_records_wait_when_the_other_machine_cannot_be_reached(self):
+        self.configure(forward_command=[sys.executable, "-c", "import sys; sys.exit(3)"])
+        self.store.apply(watch(), queue=True)
+        self.assertEqual(worker.forward(self.store, paths.load_config()), 0)
+        self.assertEqual(self.store.outbox_size(), 1)
+
+    def test_ingest_skips_a_bad_record_and_keeps_the_rest(self):
+        lines = [json.dumps(watch()), "{not json", json.dumps({"type": "watch", "video": {"id": "bad"}, "session": {"id": "s"}}), json.dumps(transcript())]
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(worker.ingest(io.StringIO("\n".join(lines) + "\n")), 2)
+        self.assertEqual(Store().video("AAAAAAAAAAA")["transcript_status"], "ok")
+
+    def test_retries_stay_on_this_machine_but_outcomes_are_forwarded(self):
+        self.configure(forward_command=["true"])
+        self.store.apply(watch())
+        with fake_ytdlp(error="timed out"):
+            worker.fetch_due(self.store, paths.load_config())
+        self.assertEqual(self.store.outbox_size(), 0)
+        self.store.requeue(statuses=("pending",))
+        self.store.db.execute("UPDATE videos SET transcript_next_at = NULL")
+        self.store.db.commit()
+        with fake_ytdlp(INFO):
+            worker.fetch_due(self.store, paths.load_config())
+        self.assertEqual(self.store.outbox_size(), 1)
+
+
+class Transcribing(LibraryCase):
+    def make_wav(self, seconds):
+        path = self.home / "speech.wav"
+        with wave.open(str(path), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(16000)
+            out.writeframes(b"\x00\x00" * 16000 * seconds)
+        return path
+
+    def test_audio_is_cut_into_pieces_that_know_where_they_start(self):
+        pieces = transcribe.split_wav(self.make_wav(25), self.home, seconds=10)
+        self.assertEqual([offset for _, offset in pieces], [0, 10, 20])
+        with wave.open(str(pieces[-1][0])) as last:
+            self.assertEqual(last.getnframes(), 5 * 16000)
+
+    def test_too_long_to_transcribe_is_said_plainly(self):
+        op = transcribe.transcribe_video("AAAAAAAAAAA", {"type": "transcript", "video_id": "AAAAAAAAAAA", "meta": {"duration": 6 * 3600}}, {"transcribe": "local", "transcribe_max_minutes": 240})
+        self.assertEqual(op["status"], "none")
+        self.assertIn("240-minute limit", op["error"])
+
+    def test_a_missing_speech_model_is_final_and_says_what_to_install(self):
+        with fake_ytdlp(INFO), mock.patch.object(transcribe, "local_backend", return_value=None):
+            op = fetch.fetch("AAAAAAAAAAA", {"transcribe": "local"}, workdir=str(self.home))
+        self.assertEqual(op["status"], "none")
+        self.assertIn("no speech model is installed", op["error"])
+
+    def test_the_local_model_is_not_fed_its_own_earlier_text(self):
+        calls = []
+
+        class Samples:
+            def astype(self, kind):
+                return self
+
+            def __truediv__(self, number):
+                return self
+
+        def transcribe_stub(samples, **options):
+            calls.append(options)
+            return {"language": "en", "segments": [{"start": 0.0, "end": 4.0, "text": " Bread needs flour."}, {"start": 4.0, "end": 9.5, "text": " And time."}]}
+
+        fakes = {
+            "mlx_whisper": types.SimpleNamespace(transcribe=transcribe_stub),
+            "numpy": types.SimpleNamespace(frombuffer=lambda data, dtype: Samples(), int16="int16", float32="float32"),
+        }
+        with mock.patch.dict(sys.modules, fakes), mock.patch.object(transcribe, "to_wav", return_value=self.make_wav(2)):
+            segments, language, source = transcribe.transcribe_local(self.home / "audio.m4a", {}, self.home)
+        self.assertEqual(calls[0]["condition_on_previous_text"], False)
+        self.assertEqual((segments, language), ([[0.0, 4.0, " Bread needs flour."], [4.0, 5.5, " And time."]], "en"))
+        self.assertIn("mlx-whisper", source)
+
+    def test_the_api_route_uploads_the_audio_and_keeps_the_times(self):
+        seen = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["content-length"]))
+                seen.update(auth=self.headers["authorization"], body=body, type=self.headers["content-type"])
+                answer = json.dumps({"language": "english", "text": "Hello there. General remarks.", "segments": [{"start": 0.0, "end": 2.5, "text": " Hello there."}, {"start": 2.5, "end": 6.0, "text": " General remarks."}]}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        key_file = self.home / "key"
+        key_file.write_text("test-key-123\n")
+        cfg = {"transcribe": "api", "transcribe_api_url": f"http://127.0.0.1:{server.server_port}/v1/audio/transcriptions", "transcribe_api_key_file": str(key_file)}
+        with fake_ytdlp(INFO), mock.patch.object(transcribe, "to_wav", return_value=None):
+            op = fetch.fetch("AAAAAAAAAAA", cfg, workdir=str(self.home))
+        self.assertEqual((op["status"], op["kind"], op["source"], op["lang"]), ("ok", "speech-model", "api whisper-1", "english"))
+        self.assertEqual(op["segments"], [[0.0, 2.5, "Hello there."], [2.5, 3.5, "General remarks."]])
+        self.assertEqual(seen["auth"], "Bearer test-key-123")
+        self.assertIn(b'name="model"\r\n\r\nwhisper-1', seen["body"])
+        self.assertIn(b"not really audio", seen["body"])
+        self.assertEqual(list(self.home.glob("tmp*")), [], "the downloaded audio must not be left behind")
+
+    def test_no_api_key_is_final(self):
+        with fake_ytdlp(INFO), mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+            op = fetch.fetch("AAAAAAAAAAA", {"transcribe": "api"}, workdir=str(self.home))
+        self.assertEqual(op["status"], "none")
+        self.assertIn("no API key", op["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

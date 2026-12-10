@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Rewind</h1>
+      <label class="switch" title="Record what I watch">
+        <input type="checkbox" id="recording" />
+        <span></span>
+      </label>
+    </header>
+    <p id="problem" hidden></p>
+    <p id="counts"></p>
+    <ul id="recent"></ul>
+    <footer>
+      <label>Count a video after <input type="number" id="min-seconds" min="5" max="3600" step="5" /> seconds</label>
+      <label><input type="checkbox" id="shorts" /> Shorts</label>
+      <label title="Videos watched on a phone, a TV or another computer, read from your YouTube history"><input type="checkbox" id="history" /> Other devices</label>
+    </footer>
+    <script src="popup.js"></script>
+  </body>
+</html>

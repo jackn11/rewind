@@ -1,0 +1,71 @@
+:root {
+  --text: #1b1b1f;
+  --soft: #6b6b76;
+  --line: #e3e3ea;
+  --back: #ffffff;
+  --accent: #d93025;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #ececf1;
+    --soft: #a0a0ad;
+    --line: #3a3a44;
+    --back: #1f1f25;
+    --accent: #ff6b5e;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 14px 16px;
+  width: 340px;
+  font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--text);
+  background: var(--back);
+}
+header { display: flex; align-items: center; justify-content: space-between; }
+h1 { margin: 0; font-size: 15px; font-weight: 650; }
+p { margin: 10px 0 0; }
+#counts { color: var(--soft); }
+#problem {
+  padding: 8px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+#problem code { display: block; margin-top: 4px; color: var(--text); }
+ul { list-style: none; margin: 10px 0 0; padding: 0; border-top: 1px solid var(--line); }
+li { display: flex; gap: 8px; align-items: baseline; padding: 7px 0; border-bottom: 1px solid var(--line); }
+li a { flex: 1; min-width: 0; color: inherit; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+li a:hover { text-decoration: underline; }
+li span { color: var(--soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
+li button { border: 0; background: none; color: var(--soft); cursor: pointer; padding: 0 2px; font-size: 14px; }
+li button:hover { color: var(--accent); }
+footer { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; color: var(--soft); }
+footer input[type="number"] {
+  width: 56px;
+  padding: 2px 4px;
+  font: inherit;
+  color: var(--text);
+  background: var(--back);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.switch { position: relative; width: 36px; height: 20px; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.switch span { position: absolute; inset: 0; border-radius: 20px; background: var(--line); transition: background 0.15s; cursor: pointer; }
+.switch span::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s;
+}
+.switch input:checked + span { background: var(--accent); }
+.switch input:checked + span::before { transform: translateX(16px); }
+.switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }

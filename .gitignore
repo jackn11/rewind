@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+extension/dist/
+web-ext-artifacts/
+node_modules/
+.venv/
+.DS_Store
+*.pem
+uv.lock
