@@ -4,11 +4,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from rewind_context import paths, worker  # noqa: E402
+from rewind_context import embed, paths, worker  # noqa: E402
 from rewind_context.store import Store  # noqa: E402
 
 
@@ -65,6 +66,11 @@ class LibraryCase(unittest.TestCase):
         # What the worker remembers between two fetches belongs to one test.
         worker._last_fetch[0] = 0.0
         worker._allowance.reset()
+        # No test fetches the search model (436 MB), whatever is installed on this machine: a
+        # test of search by meaning brings its own stand-in for it.
+        no_model = mock.patch.object(embed, "available", lambda: False)
+        no_model.start()
+        self.addCleanup(no_model.stop)
 
     def tearDown(self):
         self.store.close()

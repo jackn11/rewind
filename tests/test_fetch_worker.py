@@ -15,6 +15,11 @@ from helpers import ROOT, LibraryCase, transcript, watch
 from rewind_context import fetch, paths, transcribe, worker
 from rewind_context.store import Store
 
+try:
+    import yt_dlp as REAL_YTDLP
+except ImportError:
+    REAL_YTDLP = None
+
 JSON3 = json.dumps({"events": [{"tStartMs": 0, "dDurationMs": 4000, "segs": [{"utf8": "Welcome to the talk."}]}, {"tStartMs": 4000, "dDurationMs": 4000, "segs": [{"utf8": "Today: sourdough."}]}]}).encode()
 
 
@@ -76,8 +81,15 @@ class PickTrack(unittest.TestCase):
         self.assertEqual(self.pick(subtitles={"de": track(), "en": track()}), ("manual", "en"))
         self.assertEqual(self.pick(subtitles={"ja": track()}, automatic_captions={"en": track()}), ("manual", "ja"))
 
-    def test_a_machine_translation_is_the_last_resort(self):
-        self.assertEqual(self.pick(automatic_captions={"en": track(), "fr": track()}), ("auto", "en"))
+    def test_a_machine_translation_is_never_taken(self):
+        said, translated = "https://captions.test/said-in-fr", "https://captions.test/said-in-fr?fmt=json3&tlang=en"
+        self.assertIsNone(self.pick(automatic_captions={"en": track(translated)}))
+        self.assertEqual(self.pick(language="fr", automatic_captions={"en": track(translated), "fr": track(said)}), ("auto", "fr"))
+        # Under one language yt-dlp lists the audio's own captions among the translations into it.
+        found = fetch.pick_track({"language": "fr", "automatic_captions": {"fr": track("https://captions.test/said-in-de?tlang=fr") + track(said)}}, ["en"])
+        self.assertEqual(found, ("auto", "fr", said))
+        self.assertTrue(fetch._translated(translated))
+        self.assertFalse(fetch._translated("https://captions.test/track?lang=en&name=tlang"))
 
     def test_live_chat_and_tracks_without_the_needed_format_do_not_count(self):
         self.assertIsNone(self.pick(subtitles={"live_chat": track(), "en": [{"ext": "vtt", "url": "x"}]}))
@@ -88,8 +100,13 @@ class PickTrack(unittest.TestCase):
     DUBS = ["ar", "bn", "de-DE", "en", "es-US", "fr-FR", "hi", "id", "it", "pa", "pl", "pt-BR", "ru", "te"]
 
     def dubbed(self, *marked):
+        """What yt-dlp lists for a video with these audio tracks: each track's captions marked
+        "-orig", and under every language that track's captions translated into it by machine."""
         auto = {f"{lang}-orig": track(f"https://captions.test/said-in-{lang}") for lang in marked}
-        auto.update({lang: track(f"https://captions.test/translated-to-{lang}") for lang in ("ar", "bn", "de", "en", "es", "fr")})
+        for into in sorted(set(marked) | {"ar", "bn", "de", "en", "es", "fr"}):
+            auto[into] = []
+            for lang in marked:
+                auto[into] += track(f"https://captions.test/said-in-{lang}" + ("" if lang == into else f"?tlang={into}"))
         return auto
 
     def test_a_dubbed_video_gets_the_captions_of_its_own_language(self):
@@ -116,10 +133,23 @@ class PickTrack(unittest.TestCase):
         self.assertEqual(found, ("auto", "en", "https://captions.test/said-in-en"))
         found = fetch.pick_track({"automatic_captions": self.dubbed(*self.DUBS)}, ["nl", "ru"])
         self.assertEqual(found, ("auto", "ru", "https://captions.test/said-in-ru"))
-        # None of the dubs is in a preferred language: a translation into one, not the Arabic dub.
-        found = fetch.pick_track({"automatic_captions": self.dubbed("ar", "bn", "de-DE")}, ["en"])
-        self.assertEqual(found, ("auto", "en", "https://captions.test/translated-to-en"))
+        # None of the dubs is in a preferred language: nothing, not the Arabic dub and not a translation of it.
+        self.assertIsNone(fetch.pick_track({"automatic_captions": self.dubbed("ar", "bn", "de-DE")}, ["en"]))
         self.assertIsNone(fetch.pick_track({"automatic_captions": {"ar-orig": track(), "bn-orig": track()}}, ["en"]))
+
+    def test_a_dubbed_video_without_captions_of_its_own_audio(self):
+        # An English video whose dubs have automatic captions and whose own audio has none.
+        info = {"language": "en-US", "automatic_captions": self.dubbed("ar", "bn", "de-DE"), "subtitles": {"es": track("https://captions.test/by-the-uploader-es")}}
+        self.assertEqual(fetch.pick_track(info, ["en"]), ("manual", "es", "https://captions.test/by-the-uploader-es"))
+        self.assertIsNone(fetch.pick_track(info, ["en"], said_only=True))
+        # A dub in a language the reader asked for is a last resort too.
+        self.assertEqual(fetch.pick_track({**info, "subtitles": {}}, ["de"]), ("auto", "de-DE", "https://captions.test/said-in-de-DE"))
+        self.assertIsNone(fetch.pick_track({**info, "subtitles": {}}, ["de"], said_only=True))
+        # The uploader's captions in a preferred language are taken either way.
+        info["subtitles"]["de"] = track("https://captions.test/by-the-uploader-de")
+        self.assertEqual(fetch.pick_track(info, ["de"], said_only=True), ("manual", "de", "https://captions.test/by-the-uploader-de"))
+        # With no language known, the only captions there are stay the best guess.
+        self.assertEqual(fetch.pick_track({"subtitles": {"ja": track()}}, ["en"], said_only=True)[:2], ("manual", "ja"))
 
     def test_a_video_in_another_language_keeps_its_own_captions(self):
         self.assertEqual(self.pick(language="iw", automatic_captions={"iw-orig": track(), "iw": track(), "en": track()}), ("auto", "iw"))
@@ -420,6 +450,85 @@ class Transcribing(LibraryCase):
         op = transcribe.transcribe_video("AAAAAAAAAAA", {"type": "transcript", "video_id": "AAAAAAAAAAA", "meta": {"duration": 6 * 3600}}, {"transcribe": "local", "transcribe_max_minutes": 240})
         self.assertEqual(op["status"], "none")
         self.assertIn("240-minute limit", op["error"])
+
+    def test_audio_that_needs_a_sign_in_is_final_but_a_failed_download_is_tried_again(self):
+        op = {"type": "transcript", "video_id": "AAAAAAAAAAA", "meta": {"duration": 600}}
+        with fake_ytdlp(error="ERROR: [youtube] AAAAAAAAAAA: Sign in to confirm your age. This video may be inappropriate for some users."):
+            done = transcribe.transcribe_video("AAAAAAAAAAA", dict(op), {"transcribe": "local"}, workdir=str(self.home))
+        self.assertEqual(done["status"], "none")
+        self.assertIn("Sign in to confirm your age", done["error"])
+        with fake_ytdlp(error="ERROR: unable to download video data: timed out"):
+            with self.assertRaises(fetch.FetchError):
+                transcribe.transcribe_video("AAAAAAAAAAA", dict(op), {"transcribe": "local"}, workdir=str(self.home))
+
+    DUBBED = {**INFO, "language": "en", "subtitles": {"es": track("https://captions.test/by-the-uploader-es")},
+              "automatic_captions": {"ar-orig": track("https://captions.test/said-in-ar"), "hi-orig": track("https://captions.test/said-in-hi"),
+                                     "en": track("https://captions.test/said-in-ar?tlang=en") + track("https://captions.test/said-in-hi?tlang=en")}}
+
+    def test_the_audio_is_written_down_before_captions_that_are_not_what_was_said(self):
+        heard = ([[0.0, 4.0, "Bread needs flour."]], "en", "a speech model")
+        with fake_ytdlp(self.DUBBED), mock.patch.object(transcribe, "transcribe_local", return_value=heard):
+            op = fetch.fetch("AAAAAAAAAAA", {"transcribe": "local"}, workdir=str(self.home))
+        self.assertEqual((op["status"], op["kind"], op["lang"]), ("ok", "speech-model", "en"))
+        self.assertEqual(op["segments"], [[0.0, 4.0, "Bread needs flour."]])
+        # Without a speech model the uploader's Spanish captions are all there is.
+        with fake_ytdlp(self.DUBBED):
+            op = fetch.fetch("AAAAAAAAAAA", {})
+        self.assertEqual((op["status"], op["kind"], op["lang"]), ("ok", "manual", "es"))
+
+    def test_other_captions_are_used_when_the_audio_gives_nothing(self):
+        with fake_ytdlp(self.DUBBED), mock.patch.object(transcribe, "local_backend", return_value=None):
+            op = fetch.fetch("AAAAAAAAAAA", {"transcribe": "local"}, workdir=str(self.home))
+        self.assertEqual((op["status"], op["kind"], op["lang"], op["source"]), ("ok", "manual", "es", "youtube-captions"))
+        self.assertNotIn("error", op)
+        long = {**self.DUBBED, "duration": 6 * 3600}
+        with fake_ytdlp(long):
+            op = fetch.fetch("AAAAAAAAAAA", {"transcribe": "local", "transcribe_max_minutes": 240}, workdir=str(self.home))
+        self.assertEqual((op["status"], op["kind"]), ("ok", "manual"))
+        # And when those cannot be read either, the reason the audio gave nothing stands.
+        with fake_ytdlp(long, caption=b"{}"):
+            op = fetch.fetch("AAAAAAAAAAA", {"transcribe": "local", "transcribe_max_minutes": 240}, workdir=str(self.home))
+        self.assertEqual(op["status"], "none")
+        self.assertIn("240-minute limit", op["error"])
+
+    def test_the_audio_to_upload_is_the_smallest_in_the_videos_own_language(self):
+        with fake_ytdlp(INFO):
+            transcribe.download_audio("AAAAAAAAAAA", {}, self.home, smallest=True)
+            small = dict(sys.modules["yt_dlp"].YoutubeDL.last_options)
+            transcribe.download_audio("AAAAAAAAAAA", {}, self.home)
+            best = dict(sys.modules["yt_dlp"].YoutubeDL.last_options)
+        self.assertEqual(small["format"], best["format"])
+        self.assertEqual(small["format_sort"][0], "lang")
+        self.assertNotIn("format_sort", best)
+        self.assertNotIn("worst", small["format"])
+
+    @unittest.skipUnless(REAL_YTDLP, "needs yt-dlp")
+    def test_yt_dlp_takes_the_original_audio_of_a_dubbed_video(self):
+        def audio(name, language, preference, size, ext="m4a"):
+            return {"format_id": name, "ext": ext, "acodec": "mp4a.40.2" if ext == "m4a" else "opus", "vcodec": "none", "language": language,
+                    "language_preference": preference, "filesize": size, "abr": size / 1000, "tbr": size / 1000, "url": f"https://media.test/{name}", "protocol": "https"}
+
+        def chosen(formats, **options):
+            video = {"id": "AAAAAAAAAAA", "title": "Sourdough", "extractor": "test", "extractor_key": "Test", "webpage_url": "https://media.test/watch", "formats": [dict(f) for f in formats]}
+            with REAL_YTDLP.YoutubeDL({"quiet": True, "no_warnings": True, "simulate": True, **options}) as ydl:
+                return ydl.process_video_result(video, download=False)["format_id"]
+
+        dubbed = [audio("ar-low", "ar", -1, 2000), audio("ar-mid", "ar", -1, 5000), audio("hi-low", "hi", -1, 2100), audio("hi-mid", "hi", -1, 5100),
+                  audio("en-opus", "en-US", 10, 1800, ext="webm"), audio("en-low", "en-US", 10, 2500), audio("en-mid", "en-US", 10, 5500),
+                  {"format_id": "picture", "ext": "mp4", "acodec": "none", "vcodec": "avc1", "height": 720, "filesize": 90000, "url": "https://media.test/picture", "protocol": "https"}]
+        plain = [audio("low", None, -1, 2500), audio("mid", None, -1, 5500), audio("opus", None, -1, 1800, ext="webm")]
+        with fake_ytdlp(INFO):
+            transcribe.download_audio("AAAAAAAAAAA", {}, self.home, smallest=True)
+            small = dict(sys.modules["yt_dlp"].YoutubeDL.last_options)
+            transcribe.download_audio("AAAAAAAAAAA", {}, self.home)
+            best = dict(sys.modules["yt_dlp"].YoutubeDL.last_options)
+        small = {"format": small["format"], "format_sort": small["format_sort"]}
+        self.assertEqual(chosen(dubbed, **small), "en-low")
+        self.assertEqual(chosen(dubbed, format=best["format"]), "en-mid")
+        self.assertEqual(chosen(plain, **small), "low")
+        self.assertEqual(chosen(plain, format=best["format"]), "mid")
+        # What "the worst audio" would take: a dub.
+        self.assertEqual(chosen(dubbed, format="worstaudio[ext=m4a]/worstaudio/worst"), "ar-low")
 
     def test_a_missing_speech_model_is_final_and_says_what_to_install(self):
         with fake_ytdlp(INFO), mock.patch.object(transcribe, "local_backend", return_value=None):

@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import os
 import shutil
+import urllib.parse
 from pathlib import Path
 
 from . import text
@@ -32,6 +33,12 @@ def refused(message: str) -> bool:
     """Whether YouTube is turning this address away, whatever the video."""
     message = message.lower()
     return any(marker in message for marker in REFUSED)
+
+
+def gone(message: str) -> bool:
+    """Whether the video itself will not be given (removed, private, behind a sign-in): asking
+    again will not help."""
+    return not refused(message) and any(marker in message.lower() for marker in GONE)
 
 
 class FetchError(Exception):
@@ -120,9 +127,17 @@ def _language(key) -> str:
     return "-".join(kept)
 
 
+def _translated(url: str) -> bool:
+    """A translation YouTube makes by machine when asked ("tlang"), not a track the video has."""
+    try:
+        return bool(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("tlang"))
+    except ValueError:
+        return False
+
+
 def _json3(track_list):
     for fmt in track_list or []:
-        if fmt.get("ext") == "json3" and fmt.get("url"):
+        if fmt.get("ext") == "json3" and fmt.get("url") and not _translated(fmt["url"]):
             return fmt["url"]
     return None
 
@@ -142,16 +157,23 @@ def spoken_language(info: dict) -> str:
     return ""
 
 
-def pick_track(info: dict, languages=("en",)):
+def pick_track(info: dict, languages=("en",), said_only=False):
     """Choose the caption track that is closest to what was said.
 
     The uploader's captions in the video's own language come first, then YouTube's automatic
-    captions of the original audio, then captions in a preferred language, then anything.
-    Automatic captions in another language are machine translations and come last.
+    captions of the original audio, then the uploader's captions in a preferred language. After
+    those come the last resorts: any other uploader's captions, then the automatic captions of an
+    audio track in a preferred language. With "said_only" the last resorts are left out when the
+    video's language is known, because none of them is what was said.
 
     A video with dubbed audio tracks has automatic captions "of the audio" for every dub, each
     marked the same way as the original's ("ar-orig", "bn-orig", "en-orig", ...). Only the one in
     the video's own language is what was said.
+
+    YouTube also offers every automatic track translated by machine into every language. yt-dlp
+    lists those under the language they are translated into, so a dubbed video with no captions
+    of its own audio still has "en" tracks: translations of the dubs' captions. They are never
+    taken: they are not what was said, and YouTube refuses most requests for them.
     Returns (kind, language, url) or None.
     """
     manual = {k: v for k, v in (info.get("subtitles") or {}).items() if k != "live_chat" and _json3(v)}
@@ -184,9 +206,10 @@ def pick_track(info: dict, languages=("en",)):
         candidates.append(("auto", first(auto, original)))
     for lang in wanted:
         candidates.append(("manual", first(manual, lang)))
-    candidates.append(("manual", sorted(manual)[0] if manual else None))
-    for lang in wanted:
-        candidates.append(("auto", first(auto, lang)))
+    if not (said_only and original):
+        candidates.append(("manual", sorted(manual)[0] if manual else None))
+        for lang in wanted:
+            candidates.append(("auto", first(auto, lang)))
     for kind, key in candidates:
         if key:
             tracks = manual if kind == "manual" else auto
@@ -207,8 +230,25 @@ def video_meta(info: dict) -> dict:
     }
 
 
+def _read_captions(ydl, picked, op: dict) -> bool:
+    kind, lang, track_url = picked
+    data = ydl.urlopen(track_url).read()
+    if not data.strip():
+        raise FetchError("YouTube returned an empty caption file")
+    segments = text.parse_json3(data)
+    if not segments:
+        return False
+    op.update(status="ok", lang=lang, kind=kind, source="youtube-captions", segments=segments)
+    return True
+
+
 def fetch(video_id: str, cfg: dict, workdir=None) -> dict:
-    """Return the transcript op for one video. Raises FetchError when it is worth retrying."""
+    """Return the transcript op for one video. Raises FetchError when it is worth retrying.
+
+    Captions of what was said come first. Without them a speech model, when one is set up, writes
+    down the audio itself; captions that are not what was said (the uploader's translation into
+    another language, a dub's captions) are used only when that gives nothing.
+    """
     try:
         import yt_dlp
     except ImportError:
@@ -217,27 +257,22 @@ def fetch(video_id: str, cfg: dict, workdir=None) -> dict:
     url = f"https://www.youtube.com/watch?v={video_id}"
     op = {"type": "transcript", "video_id": video_id}
     opts = ydl_options(cfg)
+    languages = cfg.get("languages") or ["en"]
+    mode = cfg.get("transcribe") or "off"
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
             if not info:
                 raise FetchError("yt-dlp returned nothing")
             op["meta"] = video_meta(info)
-            picked = pick_track(info, cfg.get("languages") or ["en"])
-            if picked:
-                kind, lang, track_url = picked
-                data = ydl.urlopen(track_url).read()
-                if not data.strip():
-                    raise FetchError("YouTube returned an empty caption file")
-                segments = text.parse_json3(data)
-                if segments:
-                    op.update(status="ok", lang=lang, kind=kind, source="youtube-captions", segments=segments)
-                    return op
+            picked = pick_track(info, languages, said_only=(mode != "off"))
+            if picked and _read_captions(ydl, picked, op):
+                return op
     except FetchError:
         raise
     except Exception as exc:  # yt-dlp raises many kinds of error; the message tells them apart
         message = " ".join(str(exc).split())
-        if not refused(message) and any(marker in message.lower() for marker in GONE):
+        if gone(message):
             op.update(status="none", error=message[:300])
             return op
         raise FetchError(message[:300] or type(exc).__name__)
@@ -245,12 +280,21 @@ def fetch(video_id: str, cfg: dict, workdir=None) -> dict:
     if info.get("live_status") in ("is_live", "is_upcoming", "post_live"):
         raise FetchError("live stream: captions are not ready yet")
 
-    mode = cfg.get("transcribe") or "off"
-    if mode != "off":
-        from . import transcribe
+    if mode == "off":
+        op.update(status="none", error="the video has no captions")
+        return op
 
-        return transcribe.transcribe_video(video_id, op, cfg, workdir=workdir)
-    op.update(status="none", error="the video has no captions")
+    from . import transcribe
+
+    op = transcribe.transcribe_video(video_id, op, cfg, workdir=workdir)
+    other = pick_track(info, languages) if op.get("status") == "none" else None
+    if other and other != picked:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                if _read_captions(ydl, other, op):
+                    op.pop("error", None)
+        except Exception:
+            pass  # the last resort failed too: the reason the audio gave nothing stands
     return op
 
 

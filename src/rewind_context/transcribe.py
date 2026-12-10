@@ -33,12 +33,19 @@ class CannotTranscribe(Exception):
 
 # ---- audio --------------------------------------------------------------------------------
 
+# yt-dlp's order of preference for the upload: the video's own language first, then the smaller file.
+SMALLEST = ["lang", "+size", "+br"]
+
+
 def download_audio(video_id: str, cfg: dict, folder: Path, smallest: bool = False) -> Path:
     import yt_dlp
 
     # macOS's own converter reads m4a but not webm, so m4a comes first.
-    choice = "worstaudio[ext=m4a]/worstaudio/worst" if smallest else "bestaudio[ext=m4a]/bestaudio/best"
-    opts = fetch.ydl_options(cfg, skip_download=False, format=choice, outtmpl=str(folder / "audio.%(ext)s"))
+    opts = fetch.ydl_options(cfg, skip_download=False, format="bestaudio[ext=m4a]/bestaudio/best", outtmpl=str(folder / "audio.%(ext)s"))
+    if smallest:
+        # Not "worstaudio": on a video with dubbed audio tracks that is a dub. This is the smallest
+        # file among the audio in the video's own language.
+        opts["format_sort"] = SMALLEST
     opts.pop("ignore_no_formats_error", None)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -246,6 +253,13 @@ def transcribe_video(video_id: str, op: dict, cfg: dict, workdir=None) -> dict:
                 raise CannotTranscribe(f"unknown transcribe setting: {mode!r}")
     except CannotTranscribe as exc:
         op.update(status="none", error=f"no captions; {exc}")
+        return op
+    except fetch.FetchError as exc:
+        if not fetch.gone(str(exc)):
+            raise
+        # An age-restricted video, say: YouTube lists it but gives its audio only to a signed-in
+        # viewer ("cookies_from_browser" uses the browser's sign-in).
+        op.update(status="none", error=f"no captions; {exc}"[:300])
         return op
     segments = text.normalize_segments(segments)
     if not segments:
