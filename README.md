@@ -1,7 +1,6 @@
 # Rewind
 
-The YouTube videos you watch, with their transcripts, kept on your own computer so your AI
-agents can use them.
+All the YouTube videos you watch are now context for your AI agent.
 
 Ask an agent "what did that video say about sleep and caffeine?" and it finds the video you
 watched and reads its whole transcript before answering.
