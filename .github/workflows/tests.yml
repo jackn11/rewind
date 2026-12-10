@@ -29,6 +29,20 @@ jobs:
       - run: python -m pip install . numpy
       - run: python -m unittest discover -s tests -p 'test_*.py'
 
+  installer:
+    # install.sh from this checkout, on a machine that starts without uv.
+    name: Installer on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      # Through a pipe, as the README's one line runs it.
+      - run: cat install.sh | REWIND_PACKAGE="$PWD" sh
+      - run: ~/.local/bin/rewind status
+
   extension:
     name: Extension
     runs-on: ubuntu-latest

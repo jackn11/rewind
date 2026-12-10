@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import sys
 
 from . import __version__, paths, text
@@ -22,11 +21,20 @@ def cmd_install(args) -> int:
     if not written:
         print("No supported browser found. Name one: rewind install --browser firefox")
         return 1
-    for name, path in written:
-        print(f"{name}: {path}")
-    print(f"\nLibrary: {paths.db_path()}")
-    print("Next: add the Rewind extension to your browser, then give your agent the server:")
-    print(f"  claude mcp add -s user rewind -- {shutil.which('rewind') or 'rewind'} mcp")
+    print("Browsers connected: " + ", ".join(name for name, _ in written))
+    return 0
+
+
+def cmd_connect(args) -> int:
+    from . import agents
+
+    done = agents.connect(remove=args.remove)
+    for name, what in done:
+        print(f"{name}: {what}")
+    if not done:
+        print("No AI app found here (Claude Code, Codex or the Claude desktop app).")
+        if not args.remove:
+            print(f"Any MCP client works: the server is `{' '.join(agents.server_command())}` over stdio.")
     return 0
 
 
@@ -252,6 +260,10 @@ def main(argv=None) -> int:
     p.add_argument("--all", action="store_true", help="every supported browser, installed or not")
     p.add_argument("--chrome-id", action="append", help="allow another Chrome extension id (an unpacked copy in a different folder has its own)")
     p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser("connect", help="tell the AI apps on this computer about Rewind")
+    p.add_argument("--remove", action="store_true", help="take Rewind out of them again")
+    p.set_defaults(func=cmd_connect)
 
     p = sub.add_parser("uninstall", help="disconnect the browsers (the library is kept)")
     p.set_defaults(func=cmd_uninstall)

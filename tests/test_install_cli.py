@@ -46,7 +46,7 @@ class Install(unittest.TestCase):
         (self.home / ".mozilla/firefox/profiles.ini").write_text("[Profile0]\n")
         # Another program's manifest folder for a browser that was never run is not that browser.
         (self.home / ".config/google-chrome/NativeMessagingHosts").mkdir(parents=True)
-        self.assertIn("firefox:", self.run_cli("install").stdout)
+        self.assertEqual(self.run_cli("install").stdout, "Browsers connected: firefox\n")
         self.assertFalse((self.home / ".config/google-chrome/NativeMessagingHosts/rewind_host.json").exists())
         self.assertIn("firefox", self.run_cli("status").stdout)
         self.run_cli("uninstall")
