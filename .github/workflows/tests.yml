@@ -51,7 +51,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - run: node --test extension/tests/ranges.test.mjs extension/tests/history.test.mjs
+      - run: node --test extension/tests/ranges.test.mjs extension/tests/history.test.mjs extension/tests/saved.test.mjs
       - run: python3 scripts/build_extension.py
 
   browsers:

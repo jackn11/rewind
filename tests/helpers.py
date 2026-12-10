@@ -32,6 +32,19 @@ def history(video_id="AAAAAAAAAAA", day="2026-03-01", position=600, finished=Fal
     }
 
 
+def save(video_id="AAAAAAAAAAA", at="2026-03-10T18:00:00Z", place=1, position=None, finished=False, **video):
+    """A video as the Watch Later list has it: where it stood when the list was read at `at`."""
+    op = {
+        "type": "save", "video": {"id": video_id, **video}, "at": at, "place": place,
+        "client": {"browser": "firefox", "extension": "0.1.2", "tz": "America/Los_Angeles"},
+    }
+    if position is not None:
+        op["position"] = position
+    if finished:
+        op["finished"] = True
+    return op
+
+
 def transcript(video_id="AAAAAAAAAAA", lines=None, **extra):
     lines = lines or ["Bread needs flour, water, salt and yeast.", "Knead the dough for ten minutes.", "Let it rise until it doubles."]
     return {

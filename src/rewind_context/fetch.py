@@ -1,4 +1,4 @@
-"""Getting a watched video's transcript: YouTube's captions first, a speech model second.
+"""Getting a video's transcript: YouTube's captions first, a speech model second.
 
 YouTube's own web player needs a token for caption files that nothing outside the player can
 make, so captions are fetched with yt-dlp, which asks YouTube the way its other apps do. It

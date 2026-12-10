@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import text
 
-SYSTEM = """You write the entry for one video in a person's private library of YouTube videos they have watched. An AI assistant reads these entries when the person asks it a question, to decide which videos are worth opening, so an entry has to say what is actually in the video, not advertise it.
+SYSTEM = """You write the entry for one video in a person's private library of YouTube videos they have watched or saved to watch. An AI assistant reads these entries when the person asks it a question, to decide which videos are worth opening, so an entry has to say what is actually in the video, not advertise it.
 
 Write two parts, in English whatever the video's language:
 

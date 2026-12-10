@@ -65,6 +65,25 @@ class Install(unittest.TestCase):
         self.assertIn("forgot AAAAAAAAAAA", self.run_cli("forget", "https://youtu.be/AAAAAAAAAAA").stdout)
         self.assertEqual(self.run_cli("list").stdout, "")
 
+    def test_videos_saved_to_watch_later_have_their_own_list(self):
+        watch = {"type": "watch", "video": {"id": "AAAAAAAAAAA", "title": "Baking bread", "duration": 600}, "session": {"id": "s1", "ranges": [[0, 45]]}}
+        later = {"type": "save", "video": {"id": "BBBBBBBBBBB", "title": "A talk for later", "channel": "Conference", "duration": 1800}, "at": "2026-03-10T18:00:00Z", "place": 1}
+        begun = {"type": "save", "video": {"id": "CCCCCCCCCCC", "title": "Half seen", "duration": 2400}, "at": "2026-03-10T18:00:00Z", "place": 2, "position": 754}
+        self.run_cli("config", "fetch_transcripts", "false")
+        result = self.run_cli("ingest", stdin="".join(json.dumps(op) + "\n" for op in (watch, later, begun)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line.split()[1] for line in self.run_cli("list").stdout.splitlines()], ["AAAAAAAAAAA"])
+        saved = self.run_cli("list", "--saved").stdout.splitlines()
+        self.assertEqual([line.split()[1] for line in saved], ["BBBBBBBBBBB", "CCCCCCCCCCC"])
+        self.assertRegex(saved[0], r"^2026-03-10  BBBBBBBBBBB  …\s+saved/30:00  A talk for later  \[Conference\]$")
+        self.assertRegex(saved[1], r"^2026-03-10  CCCCCCCCCCC  …\s+~12:34/40:00  Half seen$")
+        status = self.run_cli("status").stdout
+        self.assertRegex(status, r"Videos:\s+1 \(0:45 watched\)")
+        self.assertRegex(status, r"Watch Later:\s+2 saved, not watched")
+        self.assertEqual(json.loads(self.run_cli("status", "--json").stdout)["saved"], 2)
+        self.assertIn("forgot BBBBBBBBBBB", self.run_cli("forget", "BBBBBBBBBBB").stdout)
+        self.assertEqual(len(self.run_cli("list", "--saved").stdout.splitlines()), 1)
+
     def test_fetch_again_with_no_stored_captions_fetches_nothing(self):
         result = self.run_cli("fetch", "--again")
         self.assertEqual(result.returncode, 0, result.stderr)

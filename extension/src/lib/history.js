@@ -95,6 +95,12 @@
       if (watch && watch.videoId === id && Number.isFinite(watch.startTimeSeconds)) entry.position = watch.startTimeSeconds;
       return false;
     });
+    return withBar(entry, percent);
+  }
+
+  // What the progress bar adds to an entry: whether the video was finished, and roughly how far it
+  // got when the entry holds no exact position.
+  function withBar(entry, percent) {
     entry.finished = percent !== null && percent >= 100;
     if (entry.position === null) {
       if (entry.finished) entry.position = entry.duration;
@@ -154,7 +160,7 @@
     return { type: 'watch', video: { id: entry.id, title: entry.title, channel: entry.channel, duration: entry.duration }, session };
   }
 
-  const api = { parse, parseDay, counts, mark, op, clockSeconds, dayOf };
+  const api = { parse, parseDay, counts, mark, op, clockSeconds, dayOf, initialData, textOf, walk, entryOf, withBar };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.WatchedHistory = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

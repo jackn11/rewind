@@ -145,10 +145,56 @@ function historyPage(signedIn) {
   return `<!doctype html><script>ytcfg.set({"LOGGED_IN":${signedIn}});</script><script>var ytInitialData = ${JSON.stringify(data)};</script>`;
 }
 
+// The stand-in for the account's Watch Later list: eight videos, one of them played above. Its
+// own page shows the first three, and a watch page opened inside the list shows the entry before
+// its video and the three after it. It lists nothing until the test says so.
+const LATER = [
+  { id: 'LATERvideo1', title: 'A talk saved for later', seconds: 1800 },
+  { id: 'LATERvideo2', title: 'Begun on a phone', seconds: 2400, percent: 31, start: 754 },
+  { id: 'LATERvideo3', title: 'Seen to the end elsewhere', seconds: 600, percent: 100 },
+  { id: 'TESTvideo02', title: 'A second talk', seconds: 150 },
+  ...[4, 5, 6, 7].map((number) => ({ id: `LATERvideo${number}`, title: `Saved talk ${number}`, seconds: 900 })),
+];
+const laterRequests = [];
+const laterWatchRequests = [];
+let laterListed = false;
+const clock = (seconds) => `${Math.floor(seconds / 60)}:${pad(seconds % 60)}`;
+const pageOf = (signedIn, data) => `<!doctype html><script>ytcfg.set({"LOGGED_IN":${signedIn}});</script><script>var ytInitialData = ${JSON.stringify(data)};</script>`;
+function laterPage(signedIn) {
+  if (!signedIn) return pageOf(false, { alerts: [] });
+  const rows = (laterListed ? LATER.slice(0, 3) : []).map((entry) => ({ playlistVideoRenderer: {
+    videoId: entry.id, title: { runs: [{ text: entry.title }] }, shortBylineText: { runs: [{ text: 'Later Channel' }] },
+    lengthText: { simpleText: clock(entry.seconds) }, lengthSeconds: String(entry.seconds), isPlayable: true,
+    navigationEndpoint: { watchEndpoint: { videoId: entry.id, playlistId: 'WL', ...(entry.start === undefined ? {} : { startTimeSeconds: entry.start }) } },
+    thumbnailOverlays: entry.percent === undefined ? [] : [{ thumbnailOverlayResumePlaybackRenderer: { percentDurationWatched: entry.percent } }],
+  } }));
+  const contents = rows.length ? [...rows, { continuationItemRenderer: {} }] : [];
+  return pageOf(true, { contents: { twoColumnBrowseResultsRenderer: { tabs: [{ tabRenderer: { content: { sectionListRenderer: { contents: [
+    { itemSectionRenderer: { contents: [{ playlistVideoListRenderer: { playlistId: 'WL', contents } }] } },
+  ] } } } }] } } });
+}
+function laterWatchPage(signedIn, id) {
+  const at = LATER.findIndex((entry) => entry.id === id);
+  if (!signedIn || !laterListed || at < 0) return pageOf(signedIn, { contents: { twoColumnWatchNextResults: {} } });
+  const rows = LATER.slice(Math.max(0, at - 1), at + 4).map((entry) => ({ playlistPanelVideoRenderer: {
+    videoId: entry.id, title: { simpleText: entry.title }, longBylineText: { runs: [{ text: 'Later Channel' }] },
+    lengthText: { simpleText: clock(entry.seconds) }, navigationEndpoint: { watchEndpoint: { videoId: entry.id, playlistId: 'WL' } },
+  } }));
+  // One more than can be seen, as when YouTube hides a video that is no longer available.
+  return pageOf(true, { contents: { twoColumnWatchNextResults: { playlist: { playlist: { playlistId: 'WL', totalVideos: LATER.length + 1, contents: rows } } } } });
+}
+
 trace('starting the page server');
 const server = createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   trace('request', req.method, req.url, req.headers.range || '');
+  const signedIn = /\bSID=signed-in\b/.test(req.headers.cookie || '');
+  if (url.pathname === '/playlist' || (url.pathname === '/watch' && url.searchParams.get('list') === 'WL')) {
+    (url.pathname === '/playlist' ? laterRequests : laterWatchRequests).push(`${url.searchParams.get('v') || ''} ${req.headers.cookie || ''}`);
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(url.pathname === '/playlist' ? laterPage(signedIn) : laterWatchPage(signedIn, url.searchParams.get('v')));
+    return;
+  }
   if (url.pathname === '/feed/history') {
     const cookie = req.headers.cookie || '';
     historyRequests.push(cookie);
@@ -177,8 +223,11 @@ const server = createServer((req, res) => {
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
-// The test copy reads the stand-in's history page instead of YouTube's.
-appendFileSync(join(extension, 'background.js'), `\nhistoryUrl = ${JSON.stringify(`${base}/feed/history`)};\n`);
+// The test copy reads the stand-in's history and Watch Later pages instead of YouTube's.
+appendFileSync(
+  join(extension, 'background.js'),
+  `\nhistoryUrl = ${JSON.stringify(`${base}/feed/history`)};\nsavedUrl = ${JSON.stringify(`${base}/playlist?list=WL`)};\nsavedWatchUrl = ${JSON.stringify(`${base}/watch`)};\n`,
+);
 
 // ---- drivers: WebDriver BiDi for Firefox, the DevTools protocol for Chromium
 function connect(wsUrl, onEvent) {
@@ -488,6 +537,51 @@ try {
     const sessionsBefore = dump().sessions.length;
     const again = await readHistory();
     check('reading the history again passes nothing on twice', again && again.passedOn === 0 && again.counted === 3 && dump().sessions.length === sessionsBefore, JSON.stringify(again));
+
+    // Watch Later: the account's list now holds eight videos. Switching the setting off and on
+    // reads it at once.
+    const readLater = async () => {
+      const before = ((await browser.evaluate(popup, `${storage}.get("savedState").then((stored) => stored.savedState || null)`)) || {}).at || 0;
+      await sleep(5);
+      await browser.evaluate(popup, '(document.getElementById("watch-later").click(), true)');
+      await sleep(300);
+      await browser.evaluate(popup, '(document.getElementById("watch-later").click(), true)');
+      return until(() => browser.evaluate(popup, `${storage}.get("savedState").then((stored) => stored.savedState || null)`), (read) => read && read.at > before, 20000);
+    };
+    const watchedBefore = dump().videos.length;
+    check('nothing came from Watch Later before it listed anything', dump().saved.length === 0 && laterWatchRequests.length === 0, JSON.stringify([dump().saved.length, laterWatchRequests]));
+    laterListed = true;
+    const later = await readLater();
+    check('the Watch Later page is asked for with the browser\'s sign-in', /SID=signed-in/.test(laterRequests[laterRequests.length - 1] || ''), JSON.stringify(laterRequests));
+    check(
+      'the whole list is read, past its first page',
+      Boolean(later) && later.signedIn && later.listed === 8 && later.passedOn === 8 && !later.problem && laterWatchRequests.map((asked) => asked.split(' ')[0]).join() === 'LATERvideo3,LATERvideo5,LATERvideo7',
+      JSON.stringify([later, laterWatchRequests]),
+    );
+    const kept = dump().saved;
+    check(
+      'saved videos are kept in the list\'s order, apart from the watched ones',
+      kept.map((video) => video.id).join() === [1, 2, 3, 4, 5, 6, 7].map((number) => `LATERvideo${number}`).join() && dump().videos.length === watchedBefore,
+      JSON.stringify([kept.map((video) => video.id), dump().videos.length, watchedBefore]),
+    );
+    const [plain, begun, ended] = kept;
+    check(
+      'a saved video has its title, channel and length, and no viewing',
+      Boolean(plain) && plain.title === 'A talk saved for later' && plain.channel === 'Later Channel' && plain.duration === 1800 && plain.watched_seconds === 0 && !plain.last_watched_at && plain.saved_place === 1,
+      JSON.stringify(plain),
+    );
+    check('how far YouTube shows a saved video played is kept', Boolean(ended) && begun.saved_position === 754 && ended.saved_position === 600, JSON.stringify([begun && begun.saved_position, ended && ended.saved_position]));
+    const onBoth = videoRow('TESTvideo02') || {};
+    check('a video on the list that was played here stays a watched one', onBoth.saved_place === 4 && onBoth.watched_seconds >= 30, JSON.stringify([onBoth.saved_place, onBoth.watched_seconds]));
+    const laterAgain = await readLater();
+    check(
+      'read again the same day, only the list\'s first page is asked for and nothing is passed on twice',
+      Boolean(laterAgain) && laterAgain.passedOn === 0 && laterAgain.listed === 3 && laterWatchRequests.length === 3 && dump().saved.length === 7,
+      JSON.stringify([laterAgain, laterWatchRequests.length]),
+    );
+    await browser.reload(popup);
+    const counted = await until(() => browser.evaluate(popup, 'document.getElementById("counts").textContent'), (text) => text.includes('Watch Later'));
+    check('the popup counts them apart', counted.startsWith(`${watchedBefore} videos · 7 from Watch Later`), counted);
 
     // The helper program goes away: reports wait in the extension and arrive when it is back.
     renameSync(manifestPath, `${manifestPath}.away`);

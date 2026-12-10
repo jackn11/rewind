@@ -42,7 +42,9 @@ li a:hover { text-decoration: underline; }
 li span { color: var(--soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
 li button { border: 0; background: none; color: var(--soft); cursor: pointer; padding: 0 2px; font-size: 14px; }
 li button:hover { color: var(--accent); }
-footer { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; color: var(--soft); }
+footer { margin-top: 12px; color: var(--soft); }
+footer div { display: flex; justify-content: space-between; margin-top: 8px; }
+footer label { white-space: nowrap; }
 footer input[type="number"] {
   width: 56px;
   padding: 2px 4px;

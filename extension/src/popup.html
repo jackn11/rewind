@@ -18,8 +18,11 @@
     <ul id="recent"></ul>
     <footer>
       <label>Count a video after <input type="number" id="min-seconds" min="5" max="3600" step="5" /> seconds</label>
-      <label><input type="checkbox" id="shorts" /> Shorts</label>
-      <label title="Videos watched on a phone, a TV or another computer, read from your YouTube history"><input type="checkbox" id="history" /> Other devices</label>
+      <div>
+        <label><input type="checkbox" id="shorts" /> Shorts</label>
+        <label title="Videos watched on a phone, a TV or another computer, read from your YouTube history"><input type="checkbox" id="history" /> Other devices</label>
+        <label title="Videos saved to Watch Later on your YouTube account, kept as saved, not watched"><input type="checkbox" id="watch-later" /> Watch Later</label>
+      </div>
     </footer>
     <script src="popup.js"></script>
   </body>

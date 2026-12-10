@@ -5,12 +5,18 @@ sends ops to the native host, the transcript fetcher produces them, and `rewind 
 replays them on another machine. Applying the same op twice leaves the library unchanged.
 
     {"type": "watch", "video": {...}, "session": {...}, "client": {...}}
+    {"type": "save", "video": {...}, "at": ..., "place": ..., "position": ..., "client": {...}}
     {"type": "transcript", "video_id": "...", "status": "ok" | "none" | "error", ...}
     {"type": "forget", "video_id": "..."}
 
 A watch session comes from one of two places. The extension measures a video played in its
 browser: which seconds played. YouTube's own history covers every other device, and says only
 which day a video was watched and how far it got ("source": "history", "day", "position").
+
+A save is a video on the account's Watch Later list: when the list was read ("at"), where the
+video stood on it ("place") and how far YouTube shows it played ("position"), if at all. It is
+not a viewing: the video is kept with its transcript, marked as saved, until a watch session
+makes it a watched one.
 """
 from __future__ import annotations
 
@@ -25,7 +31,7 @@ from . import paths, text
 
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # How long to wait before trying a video's captions again, by attempt number.
 RETRY_MINUTES = [2, 10, 60, 360, 1440, 1440, 2880, 5760]
@@ -77,6 +83,10 @@ CREATE TABLE IF NOT EXISTS videos (
     watched_seconds REAL NOT NULL DEFAULT 0,
     watched_ranges TEXT NOT NULL DEFAULT '[]',
     history_seconds REAL,
+    saved_at TEXT,
+    saved_day TEXT,
+    saved_place INTEGER,
+    saved_position REAL,
     transcript_status TEXT NOT NULL DEFAULT 'pending',
     transcript_lang TEXT,
     transcript_kind TEXT,
@@ -158,6 +168,10 @@ ADDED_COLUMNS = [
     ("videos", "topics", "TEXT"),
     ("videos", "summary_model", "TEXT"),
     ("videos", "summary_at", "TEXT"),
+    ("videos", "saved_at", "TEXT"),
+    ("videos", "saved_day", "TEXT"),
+    ("videos", "saved_place", "INTEGER"),
+    ("videos", "saved_position", "REAL"),
 ]
 
 FTS_SCHEMA = """
@@ -280,7 +294,8 @@ class Store:
             raise StoreError("an op must be a JSON object")
         kind = op.get("type")
         handler = {
-            "watch": self._apply_watch, "transcript": self._apply_transcript, "forget": self._apply_forget,
+            "watch": self._apply_watch, "save": self._apply_save,
+            "transcript": self._apply_transcript, "forget": self._apply_forget,
             "embedding": self._apply_embedding, "summary": self._apply_summary,
             "summary_vector": self._apply_summary_vector,
         }.get(kind)
@@ -320,17 +335,7 @@ class Store:
         created = self._ensure_video(video_id, now)
         row = self.db.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
 
-        changes = {}
-        if not row["meta_final"]:
-            for field in ("title", "channel"):
-                value = text.clean(str(video.get(field) or ""))
-                if value and value != row[field]:
-                    changes[field] = value
-            if video.get("channel_id") and video.get("channel_id") != row["channel_id"]:
-                changes["channel_id"] = str(video["channel_id"])
-            duration = video.get("duration")
-            if isinstance(duration, (int, float)) and 0 < duration < 1e7 and duration != row["duration"]:
-                changes["duration"] = float(duration)
+        changes = self._details_from_page(row, video)
         if video.get("kind") in ("video", "short", "live") and video.get("kind") != row["kind"]:
             changes["kind"] = video["kind"]
         if video.get("is_live") is not None and int(bool(video.get("is_live"))) != row["is_live"]:
@@ -374,6 +379,60 @@ class Store:
             (session_id, video_id, started, updated, text.ranges_total(ranges), json.dumps(ranges), browser, tz, source, position, day),
         )
         self._refresh_watch_totals(video_id, now)
+        if created or "title" in changes or "channel" in changes:
+            self._reindex(video_id)
+        return {"ok": True, "video_id": video_id, "new": created}
+
+    @staticmethod
+    def _details_from_page(row, video: dict) -> dict:
+        """What a page of YouTube says of a video (title, channel, length), as changes to its row.
+        Once a transcript's fetch has given the video's own details, the page's no longer count."""
+        changes = {}
+        if row["meta_final"]:
+            return changes
+        for field in ("title", "channel"):
+            value = text.clean(str(video.get(field) or ""))
+            if value and value != row[field]:
+                changes[field] = value
+        if video.get("channel_id") and video.get("channel_id") != row["channel_id"]:
+            changes["channel_id"] = str(video["channel_id"])
+        duration = video.get("duration")
+        if isinstance(duration, (int, float)) and 0 < duration < 1e7 and duration != row["duration"]:
+            changes["duration"] = float(duration)
+        return changes
+
+    def _apply_save(self, op: dict) -> dict:
+        """A video on the Watch Later list. Kept of it: when it was first seen there and where it
+        stood on the list then, and the furthest YouTube has shown it played. That position has
+        no date, so it is not a viewing."""
+        video = op.get("video") or {}
+        video_id = self._check_id(video.get("id"))
+        now = now_iso()
+        # A forgotten video is still on the list, which would bring it back at every reading.
+        # Playing it brings it back.
+        if self._forgotten_at(video_id):
+            return {"ok": True, "video_id": video_id, "new": False, "ignored": "forgotten"}
+        created = self._ensure_video(video_id, now)
+        row = self.db.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
+        changes = self._details_from_page(row, video)
+        at = _iso(op.get("at"), now)
+        if not row["saved_at"] or at < row["saved_at"]:
+            place = op.get("place")
+            place = place if isinstance(place, int) and not isinstance(place, bool) and 0 < place < 1e6 else None
+            changes.update(saved_at=at, saved_day=local_day(at, (op.get("client") or {}).get("tz")), saved_place=place)
+        duration = changes.get("duration") or row["duration"]
+        position = op.get("position")
+        position = float(position) if isinstance(position, (int, float)) and not isinstance(position, bool) and 0 <= position < 1e7 else None
+        if position is None and op.get("finished") and duration:
+            position = float(duration)
+        if position and duration:
+            position = min(position, duration)
+        if position and position > (row["saved_position"] or 0.0):
+            changes["saved_position"] = position
+        if changes:
+            changes["updated_at"] = now
+            sets = ", ".join(f"{name} = ?" for name in changes)
+            self.db.execute(f"UPDATE videos SET {sets} WHERE id = ?", (*changes.values(), video_id))
         if created or "title" in changes or "channel" in changes:
             self._reindex(video_id)
         return {"ok": True, "video_id": video_id, "new": created}
@@ -565,7 +624,7 @@ class Store:
             row["id"]
             for row in self.db.execute(
                 "SELECT v.id FROM videos v LEFT JOIN summary_vectors s ON s.video_id = v.id AND s.key = ? "
-                "WHERE v.summary IS NOT NULL AND s.video_id IS NULL ORDER BY v.last_watched_at DESC LIMIT ?",
+                "WHERE v.summary IS NOT NULL AND s.video_id IS NULL ORDER BY v.last_watched_at DESC, v.saved_at DESC, v.saved_place LIMIT ?",
                 (key, int(limit)),
             )
         ]
@@ -575,7 +634,7 @@ class Store:
         return [
             row["id"]
             for row in self.db.execute(
-                "SELECT id FROM videos WHERE transcript_status = 'ok' AND summary IS NULL ORDER BY last_watched_at DESC LIMIT ?",
+                "SELECT id FROM videos WHERE transcript_status = 'ok' AND summary IS NULL ORDER BY last_watched_at DESC, saved_at DESC, saved_place LIMIT ?",
                 (int(limit),),
             )
         ]
@@ -592,7 +651,7 @@ class Store:
             row["id"]
             for row in self.db.execute(
                 "SELECT v.id FROM videos v LEFT JOIN embeddings e ON e.video_id = v.id AND e.key = ? "
-                "WHERE v.transcript_status = 'ok' AND e.video_id IS NULL ORDER BY v.last_watched_at DESC LIMIT ?",
+                "WHERE v.transcript_status = 'ok' AND e.video_id IS NULL ORDER BY v.last_watched_at DESC, v.saved_at DESC, v.saved_place LIMIT ?",
                 (key, int(limit)),
             )
         ]
@@ -640,7 +699,8 @@ class Store:
         rows = self.db.execute(
             "SELECT id FROM videos WHERE transcript_status = 'pending' "
             "AND (transcript_next_at IS NULL OR transcript_next_at <= ?) "
-            "ORDER BY last_watched_at DESC LIMIT ?",
+            # What was watched comes first, then what is only saved, in the list's order.
+            "ORDER BY last_watched_at DESC, saved_at DESC, saved_place LIMIT ?",
             (now_iso(), limit),
         ).fetchall()
         return [row["id"] for row in rows]
@@ -717,16 +777,23 @@ class Store:
         data["url"] = video_url(data["id"])
         return data
 
-    def _filters(self, after=None, before=None, channel=None, alias="v"):
+    def _filters(self, after=None, before=None, channel=None, alias="v", saved=None):
+        """`saved` picks the videos that are on the Watch Later list and were never watched (True),
+        every other video (False), or both (None). For the saved ones the dates are those they
+        were first seen on the list."""
         where, args = [], []
+        only_saved = f"({alias}.last_watched_at IS NULL AND {alias}.saved_at IS NOT NULL)"
+        if saved is not None:
+            where.append(only_saved if saved else f"NOT {only_saved}")
+        first, last = ("saved", "saved") if saved else ("first_watched", "last_watched")
         # A bare date means that day where the viewer was; a full timestamp is compared exactly.
         if after:
             exact = len(str(after)) > 10
-            where.append(f"{alias}.{'last_watched_at' if exact else 'last_watched_day'} >= ?")
+            where.append(f"{alias}.{last}_{'at' if exact else 'day'} >= ?")
             args.append(_iso(after, after) if exact else str(after))
         if before:
             exact = len(str(before)) > 10
-            where.append(f"{alias}.{'first_watched_at' if exact else 'first_watched_day'} <= ?")
+            where.append(f"{alias}.{first}_{'at' if exact else 'day'} <= ?")
             args.append(_iso(before, before) if exact else str(before))
         if channel:
             where.append(f"{alias}.channel LIKE ? ESCAPE '\\'")
@@ -734,16 +801,19 @@ class Store:
             args.append(f"%{escaped}%")
         return where, args
 
-    def list(self, limit: int = 50, offset: int = 0, after=None, before=None, channel=None) -> list:
-        where, args = self._filters(after, before, channel)
+    def list(self, limit: int = 50, offset: int = 0, after=None, before=None, channel=None, saved: bool = False) -> list:
+        """The watched videos, last watched first; with `saved`, the ones that are on the Watch
+        Later list and were never watched: the latest found there first, and those found together
+        in the list's order."""
+        where, args = self._filters(after, before, channel, saved=bool(saved))
         sql = "SELECT v.* FROM videos v"
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY v.last_watched_at DESC, v.id LIMIT ? OFFSET ?"
+        sql += f" ORDER BY {'v.saved_at DESC, v.saved_place' if saved else 'v.last_watched_at DESC'}, v.id LIMIT ? OFFSET ?"
         return [self._video_dict(r) for r in self.db.execute(sql, (*args, int(limit), int(offset)))]
 
-    def count(self, after=None, before=None, channel=None) -> int:
-        where, args = self._filters(after, before, channel)
+    def count(self, after=None, before=None, channel=None, saved=None) -> int:
+        where, args = self._filters(after, before, channel, saved=saved)
         sql = "SELECT COUNT(*) FROM videos v"
         if where:
             sql += " WHERE " + " AND ".join(where)
@@ -754,6 +824,7 @@ class Store:
             "SELECT COUNT(*) AS videos, COALESCE(SUM(transcript_status = 'ok'), 0) AS with_transcript, "
             "COALESCE(SUM(transcript_status = 'pending'), 0) AS pending, "
             "COALESCE(SUM(transcript_status IN ('none', 'error')), 0) AS without_transcript, "
+            "COALESCE(SUM(last_watched_at IS NULL AND saved_at IS NOT NULL), 0) AS saved, "
             "COALESCE(SUM(watched_seconds), 0) AS watched_seconds, MAX(last_watched_at) AS last_watched_at, "
             "MAX(last_watched_day) AS last_watched_day "
             "FROM videos"
@@ -913,7 +984,7 @@ class Store:
         """How much of the video was watched, 0 to 1 (0.5 when its length is not known)."""
         if not row["duration"]:
             return 0.5
-        return max(0.0, min(1.0, (row["watched_seconds"] or 0) / row["duration"]))
+        return max(0.0, min(1.0, max(row["watched_seconds"] or 0, row["saved_position"] or 0) / row["duration"]))
 
 
 def _shorten(passage: str, words: int) -> str:

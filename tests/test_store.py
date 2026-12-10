@@ -2,7 +2,7 @@ import json
 import sqlite3
 import unittest
 
-from helpers import LibraryCase, history, transcript, watch
+from helpers import LibraryCase, history, save, transcript, watch
 from rewind_context import paths
 from rewind_context.store import Store, StoreError
 
@@ -295,6 +295,115 @@ class OtherDevices(LibraryCase):
         video = self.store.video("BBBBBBBBBBB")
         self.assertEqual((video["title"], video["watched_seconds"], video["history_seconds"], video["watched_ranges"]), ("Kept", 900.0, 900.0, [[0.0, 40.0]]))
         self.assertEqual((video["first_watched_day"], video["last_watched_day"]), ("2026-02-01", "2026-03-01"))
+
+
+class WatchLater(LibraryCase):
+    """Videos on the Watch Later list are kept with their transcripts, apart from the watched ones."""
+
+    def ids(self, **options):
+        return [video["id"] for video in self.store.list(**options)]
+
+    def test_a_saved_video_is_kept_and_is_not_a_watched_one(self):
+        self.assertTrue(self.store.apply(save(title="A talk for later", channel="Conference", duration=1800))["new"])
+        video = self.store.video("AAAAAAAAAAA")
+        self.assertEqual((video["title"], video["channel"], video["duration"]), ("A talk for later", "Conference", 1800.0))
+        self.assertEqual((video["saved_at"], video["saved_day"], video["saved_place"], video["saved_position"]), ("2026-03-10T18:00:00Z", "2026-03-10", 1, None))
+        self.assertEqual((video["last_watched_at"], video["watched_seconds"], video["transcript_status"]), (None, 0.0, "pending"))
+        self.assertEqual((self.ids(), self.ids(saved=True)), ([], ["AAAAAAAAAAA"]))
+        self.assertEqual((self.store.count(), self.store.count(saved=True), self.store.count(saved=False)), (1, 1, 0))
+        stats = self.store.stats()
+        self.assertEqual((stats["videos"], stats["saved"], stats["pending"]), (1, 1, 1))
+        self.assertEqual(self.store.due_transcripts(), ["AAAAAAAAAAA"])
+
+    def test_the_day_is_the_day_where_the_list_was_read(self):
+        self.store.apply(save(at=1796880600000))  # 05:30 UTC on 10 December, the evening of the 9th in California
+        video = self.store.video("AAAAAAAAAAA")
+        self.assertEqual((video["saved_at"], video["saved_day"]), ("2026-12-10T05:30:00Z", "2026-12-09"))
+        self.assertEqual((self.ids(saved=True, before="2026-12-09"), self.ids(saved=True, after="2026-12-10")), (["AAAAAAAAAAA"], []))
+
+    def test_watching_it_makes_it_a_watched_video(self):
+        self.store.apply(save(title="A talk for later"))
+        self.store.apply(watch())
+        self.assertEqual((self.ids(), self.ids(saved=True), self.store.stats()["saved"]), (["AAAAAAAAAAA"], [], 0))
+        self.assertEqual(self.store.video("AAAAAAAAAAA")["saved_at"], "2026-03-10T18:00:00Z")
+
+    def test_a_watched_video_put_on_the_list_stays_a_watched_one(self):
+        self.store.apply(watch(title="Baking bread"))
+        self.assertFalse(self.store.apply(save())["new"])
+        self.assertEqual((self.ids(), self.ids(saved=True), self.store.count(saved=False)), (["AAAAAAAAAAA"], [], 1))
+
+    def test_read_again_it_keeps_its_first_time_and_place_and_the_furthest_it_played(self):
+        self.store.apply(save(at="2026-03-10T18:00:00Z", place=7, position=300, duration=1800))
+        self.store.apply(save(at="2026-03-12T09:00:00Z", place=3, position=120))
+        self.store.apply(save(at="2026-03-14T09:00:00Z", place=2))
+        video = self.store.video("AAAAAAAAAAA")
+        self.assertEqual((video["saved_at"], video["saved_place"], video["saved_position"]), ("2026-03-10T18:00:00Z", 7, 300.0))
+        # Another browser that read the list earlier.
+        self.store.apply(save(at="2026-03-09T08:00:00Z", place=5, position=900))
+        video = self.store.video("AAAAAAAAAAA")
+        self.assertEqual((video["saved_at"], video["saved_day"], video["saved_place"], video["saved_position"]), ("2026-03-09T08:00:00Z", "2026-03-09", 5, 900.0))
+
+    def test_how_far_it_played_stops_at_the_end(self):
+        self.store.apply(save("AAAAAAAAAAA", position=5000, duration=1800))
+        self.store.apply(save("BBBBBBBBBBB", finished=True, duration=720))
+        self.store.apply(save("CCCCCCCCCCC", finished=True))  # its length is not known yet
+        self.store.apply(save("DDDDDDDDDDD", position=0, duration=600))
+        self.assertEqual([self.store.video(video_id)["saved_position"] for video_id in ("AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC", "DDDDDDDDDDD")], [1800.0, 720.0, None, None])
+
+    def test_the_list_keeps_its_order_and_later_additions_come_first(self):
+        for place, video_id in enumerate(("CCCCCCCCCCC", "AAAAAAAAAAA", "BBBBBBBBBBB"), 1):
+            self.store.apply(save(video_id, place=place))
+        self.assertEqual(self.ids(saved=True), ["CCCCCCCCCCC", "AAAAAAAAAAA", "BBBBBBBBBBB"])
+        self.store.apply(save("DDDDDDDDDDD", at="2026-03-11T18:00:00Z", place=4))
+        self.assertEqual(self.ids(saved=True), ["DDDDDDDDDDD", "CCCCCCCCCCC", "AAAAAAAAAAA", "BBBBBBBBBBB"])
+        self.assertEqual(self.ids(saved=True, limit=2, offset=1), ["CCCCCCCCCCC", "AAAAAAAAAAA"])
+
+    def test_transcripts_of_watched_videos_are_fetched_first_then_the_list_in_order(self):
+        self.store.apply(save("BBBBBBBBBBB", place=2))
+        self.store.apply(save("AAAAAAAAAAA", place=1))
+        self.store.apply(watch("CCCCCCCCCCC", session="c1"))
+        self.assertEqual(self.store.due_transcripts(), ["CCCCCCCCCCC", "AAAAAAAAAAA", "BBBBBBBBBBB"])
+
+    def test_saved_videos_are_searched_with_the_rest_but_have_no_day_watched(self):
+        self.store.apply(save(title="Sourdough for later", duration=600))
+        self.store.apply(transcript())
+        self.store.apply(watch("BBBBBBBBBBB", session="b1", title="Knead dough by hand"))
+        self.assertEqual({video["id"] for video in self.store.search("knead dough")}, {"AAAAAAAAAAA", "BBBBBBBBBBB"})
+        self.assertEqual([video["id"] for video in self.store.search("knead dough", after="2026-01-01")], ["BBBBBBBBBBB"])
+
+    def test_forgotten_it_stays_gone_while_it_is_on_the_list_and_playing_it_brings_it_back(self):
+        self.store.apply(save())
+        self.store.apply({"type": "forget", "video_id": "AAAAAAAAAAA", "at": "2026-03-11T00:00:00Z"})
+        self.assertEqual(self.store.apply(save(at="2026-03-12T18:00:00Z")).get("ignored"), "forgotten")
+        self.assertEqual(self.store.count(), 0)
+        again = watch()
+        again["session"].update(started_at="2026-03-13T10:00:00Z", updated_at="2026-03-13T10:05:00Z")
+        self.assertTrue(self.store.apply(again)["new"])
+        self.assertEqual((self.ids(), self.ids(saved=True)), (["AAAAAAAAAAA"], []))
+
+    def test_bad_records_are_refused(self):
+        with self.assertRaises(StoreError):
+            self.store.apply({"type": "save", "video": {"id": "nope"}})
+        with self.assertRaises(StoreError):
+            self.store.apply({"type": "save"})
+        # Odd values are left out, not stored.
+        self.store.apply({"type": "save", "video": {"id": "AAAAAAAAAAA", "duration": "long"}, "place": "first", "position": True})
+        video = self.store.video("AAAAAAAAAAA")
+        self.assertEqual((video["duration"], video["saved_place"], video["saved_position"]), (None, None, None))
+        self.assertRegex(video["saved_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 35), "this SQLite cannot drop a column")
+    def test_a_library_made_before_watch_later_gains_the_columns(self):
+        self.store.apply(watch(title="Kept"))
+        self.store.close()
+        old = sqlite3.connect(paths.db_path())
+        for column in ("saved_at", "saved_day", "saved_place", "saved_position"):
+            old.execute(f"ALTER TABLE videos DROP COLUMN {column}")
+        old.commit()
+        old.close()
+        self.store = Store()
+        self.store.apply(save("BBBBBBBBBBB", title="For later"))
+        self.assertEqual((self.ids(), self.ids(saved=True), self.store.stats()["saved"]), (["AAAAAAAAAAA"], ["BBBBBBBBBBB"], 1))
 
 
 class Forgetting(LibraryCase):

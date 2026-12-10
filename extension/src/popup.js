@@ -56,11 +56,20 @@ async function refresh() {
   $('min-seconds').value = state.settings.minSeconds;
   $('shorts').checked = state.settings.shorts;
   $('history').checked = state.settings.history;
+  $('watch-later').checked = state.settings.watchLater;
   showProblem(state.problem || '');
   if (state.host) {
-    const parts = [`${state.host.videos} video${state.host.videos === 1 ? '' : 's'}`];
+    // Videos saved to Watch Later and not watched are counted apart from the watched ones.
+    const saved = state.host.saved || 0;
+    const watched = state.host.videos - saved;
+    const parts = [`${watched} video${watched === 1 ? '' : 's'}`];
+    if (saved) parts.push(`${saved} from Watch Later`);
     if (state.host.pending) parts.push(`${state.host.pending} waiting for a transcript`);
-    if (state.settings.history && state.history && !state.history.signedIn && !state.history.problem) parts.push('sign in to YouTube here for other devices');
+    const signedOut = (wanted, read) => wanted && read && !read.signedIn && !read.problem;
+    const missing = [signedOut(state.settings.history, state.history) && 'other devices', signedOut(state.settings.watchLater, state.saved) && 'Watch Later'].filter(Boolean);
+    if (missing.length) parts.push(`sign in to YouTube here for ${missing.join(' and ')}`);
+    // A helper from before Watch Later says nothing of what it accepts.
+    if (state.settings.watchLater && !(state.host.accepts || []).includes('save')) parts.push('update the rewind program for Watch Later');
     $('counts').textContent = parts.join(' · ');
     showRecent(state.host.recent || []);
   } else {
@@ -72,6 +81,7 @@ async function refresh() {
 $('recording').addEventListener('change', (event) => api.storage.local.set({ paused: !event.target.checked }));
 $('shorts').addEventListener('change', (event) => api.storage.local.set({ shorts: event.target.checked }));
 $('history').addEventListener('change', (event) => api.storage.local.set({ history: event.target.checked }));
+$('watch-later').addEventListener('change', (event) => api.storage.local.set({ watchLater: event.target.checked }));
 $('min-seconds').addEventListener('change', (event) => {
   const value = Math.min(3600, Math.max(5, Math.round(Number(event.target.value) || 30)));
   event.target.value = value;

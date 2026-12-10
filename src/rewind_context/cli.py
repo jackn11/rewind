@@ -101,7 +101,9 @@ def cmd_status(args) -> int:
         return 0
     print(f"Rewind {__version__}")
     print(f"Library:      {paths.db_path()}")
-    print(f"Videos:       {stats['videos']} ({text.fmt_time(stats['watched_seconds'])} watched)")
+    print(f"Videos:       {stats['videos'] - stats['saved']} ({text.fmt_time(stats['watched_seconds'])} watched)")
+    if stats["saved"]:
+        print(f"Watch Later:  {stats['saved']} saved, not watched")
     print(f"Transcripts:  {stats['with_transcript']} stored, {stats['pending']} waiting, {stats['without_transcript']} without")
     print(f"Last watched: {stats['last_watched_day'] or 'nothing yet'}")
     try:
@@ -143,19 +145,26 @@ def cmd_status(args) -> int:
 
 
 def _line(video: dict) -> str:
-    # "~" marks a time that is how far the video got on another device, not seconds played.
-    amount = ("~" if video.get("history_seconds") is not None and not video.get("watched_ranges") else "") + text.fmt_time(video["watched_seconds"])
+    if video.get("saved_at") and not video.get("last_watched_at"):
+        # Saved to Watch Later and not watched: the day it was first seen on the list, and how
+        # far YouTube shows it played, if at all.
+        day = video.get("saved_day") or video["saved_at"]
+        amount = "~" + text.fmt_time(video["saved_position"]) if video.get("saved_position") else "saved"
+    else:
+        day = video.get("last_watched_day") or video.get("last_watched_at") or ""
+        # "~" marks a time that is how far the video got on another device, not seconds played.
+        amount = ("~" if video.get("history_seconds") is not None and not video.get("watched_ranges") else "") + text.fmt_time(video["watched_seconds"])
     if video.get("duration"):
         amount += f"/{text.fmt_time(video['duration'])}"
     mark = {"ok": "T", "pending": "…", "none": "-", "error": "!"}.get(video["transcript_status"], "?")
     title = video["title"] or "(title not known yet)"
     channel = f"  [{video['channel']}]" if video.get("channel") else ""
-    return f"{str(video.get('last_watched_day') or video.get('last_watched_at') or '')[:10]}  {video['id']}  {mark}  {amount:>15}  {title}{channel}"
+    return f"{str(day)[:10]}  {video['id']}  {mark}  {amount:>15}  {title}{channel}"
 
 
 def cmd_list(args) -> int:
     store = _store()
-    for video in store.list(limit=args.limit, after=args.after, before=args.before, channel=args.channel):
+    for video in store.list(limit=args.limit, after=args.after, before=args.before, channel=args.channel, saved=args.saved):
         print(_line(video))
     store.close()
     return 0
@@ -277,6 +286,7 @@ def main(argv=None) -> int:
     p.add_argument("--after")
     p.add_argument("--before")
     p.add_argument("--channel")
+    p.add_argument("--saved", action="store_true", help="the videos saved to Watch Later and not watched, instead")
     p.set_defaults(func=cmd_list)
 
     p = sub.add_parser("search", help="search titles, channels and transcripts")

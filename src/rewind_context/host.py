@@ -15,6 +15,10 @@ from .store import Store, StoreError
 
 MAX_REPLY = 900_000  # browsers refuse replies over 1 MB
 
+# The records an extension may send. The status reply names them, so that a newer extension
+# does not send a kind this program would refuse.
+ACCEPTS = ("watch", "forget", "save")
+
 
 def read_message(stream):
     header = stream.read(4)
@@ -69,10 +73,11 @@ def handle(store: Store, message: dict, cfg: dict) -> dict:
         stats = store.stats()
         return {
             "ok": True, "version": __version__, "home": str(paths.home()),
-            "videos": stats["videos"], "with_transcript": stats["with_transcript"],
+            "videos": stats["videos"], "saved": stats["saved"], "with_transcript": stats["with_transcript"],
             "pending": stats["pending"], "recent": recent(store, int(message.get("recent") or 5)),
+            "accepts": list(ACCEPTS),
         }
-    if kind in ("watch", "forget"):
+    if kind in ACCEPTS:
         result = store.apply(message, queue=bool(cfg.get("forward_command")))
         start_worker()
         return result
@@ -85,8 +90,8 @@ def handle(store: Store, message: dict, cfg: dict) -> dict:
         applied, skipped = 0, []
         for op in message.get("ops") or []:
             try:
-                if not isinstance(op, dict) or op.get("type") not in ("watch", "forget"):
-                    raise StoreError("only watch and forget records can be sent together")
+                if not isinstance(op, dict) or op.get("type") not in ACCEPTS:
+                    raise StoreError("only watch, save and forget records can be sent together")
                 store.apply(op, queue=bool(cfg.get("forward_command")))
                 applied += 1
             except StoreError as exc:  # one bad record must not hold back the rest

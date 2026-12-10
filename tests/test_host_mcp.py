@@ -5,7 +5,7 @@ import subprocess
 import sys
 import unittest
 
-from helpers import ROOT, LibraryCase, history, transcript, watch
+from helpers import ROOT, LibraryCase, history, save, transcript, watch
 from rewind_context import mcp
 from rewind_context.store import Store
 
@@ -39,7 +39,8 @@ class NativeHost(LibraryCase):
         result = run(["host", "chrome-extension://x/"], frame({"type": "status"}) + frame(watch(title="Baking bread")) + frame({"type": "status"}) + frame({"type": "nonsense"}), self.home)
         self.assertEqual(result.returncode, 0, result.stderr)
         first, saved, second, unknown = unframe(result.stdout)
-        self.assertEqual((first["ok"], first["videos"]), (True, 0))
+        self.assertEqual((first["ok"], first["videos"], first["saved"]), (True, 0, 0))
+        self.assertEqual(first["accepts"], ["watch", "forget", "save"])
         self.assertEqual(saved, {"ok": True, "video_id": "AAAAAAAAAAA", "new": True})
         self.assertEqual((second["videos"], second["recent"][0]["title"]), (1, "Baking bread"))
         self.assertFalse(unknown["ok"])
@@ -62,6 +63,14 @@ class NativeHost(LibraryCase):
         (reply,) = unframe(run(["host"], frame({"type": "batch", "ops": ops}), self.home).stdout)
         self.assertEqual((reply["ok"], reply["applied"], len(reply["skipped"])), (True, 2, 2))
         self.assertEqual(sorted(v["id"] for v in Store().list()), ["AAAAAAAAAAA", "BBBBBBBBBBB"])
+
+    def test_the_watch_later_list_arrives_as_saved_videos(self):
+        ops = [save("AAAAAAAAAAA", place=1, title="A talk for later"), save("nope"), save("BBBBBBBBBBB", place=2, position=300, duration=1800)]
+        batch, single, status = unframe(run(["host"], frame({"type": "batch", "ops": ops}) + frame(save("CCCCCCCCCCC", place=3)) + frame({"type": "status"}), self.home).stdout)
+        self.assertEqual((batch["applied"], len(batch["skipped"]), single["new"]), (2, 1, True))
+        # They are counted apart, and the popup's list of what was watched stays as it was.
+        self.assertEqual((status["videos"], status["saved"], status["pending"], status["recent"]), (3, 3, 3, []))
+        self.assertEqual([v["id"] for v in Store().list(saved=True)], ["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"])
 
     def test_the_hourly_wake_is_answered(self):
         (reply,) = unframe(run(["host"], frame({"type": "wake"}), self.home).stdout)
@@ -118,7 +127,7 @@ class McpServer(LibraryCase):
         result = self.call("search_watched_videos", query="knead dough")
         body = result["content"][0]["text"]
         self.assertFalse(result["isError"])
-        self.assertIn("1 watched video matches", body)
+        self.assertIn('1 video matches "knead dough" (best first; 2 videos in the library).', body)
         self.assertIn("id: AAAAAAAAAAA", body)
         self.assertIn("0:40 of 33:20", body)
         self.assertIn("read its whole transcript", body)
@@ -136,13 +145,57 @@ class McpServer(LibraryCase):
 
     def test_a_search_with_no_match_says_so(self):
         body = self.call("search_watched_videos", query="volcano")["content"][0]["text"]
-        self.assertIn("No watched video matches", body)
-        self.assertIn("2 videos in the library", body)
+        self.assertIn('No video matches "volcano" (2 videos in the library).', body)
 
     def test_list(self):
         body = self.call("list_watched_videos")["content"][0]["text"]
-        self.assertIn("Watched videos 1 to 2 of 2", body)
+        self.assertIn("Watched videos 1 to 2 of 2, newest first.", body)
         self.assertIn("transcript: none", body)
+        self.assertNotIn("Watch Later", body)
+
+    def test_videos_saved_to_watch_later_are_told_apart_from_watched_ones(self):
+        self.store.apply(save("CCCCCCCCCCC", place=1, title="A talk for later", channel="Conference", duration=1800))
+        self.store.apply(transcript("CCCCCCCCCCC"))
+        self.store.apply(save("DDDDDDDDDDD", place=2, title="Half seen", position=754, duration=2400))
+        self.store.apply(save("EEEEEEEEEEE", place=3, title="Seen to the end", finished=True, duration=720))
+        since = "seen on the list since 2026-03-10"
+
+        watched = self.call("list_watched_videos")["content"][0]["text"]
+        self.assertIn("Watched videos 1 to 2 of 2, newest first.", watched)
+        self.assertNotIn("A talk for later", watched)
+        self.assertTrue(watched.endswith("Not in this list: 3 videos saved to Watch Later and not watched. list_watched_videos(saved=true) lists them."))
+
+        listing = self.call("list_watched_videos", saved=True)["content"][0]["text"]
+        self.assertIn("Videos saved to Watch Later and not watched, 1 to 3 of 3 ", listing)
+        self.assertNotIn("Baking bread", listing)
+        self.assertIn(f"id: CCCCCCCCCCC · saved to Watch Later, not watched ({since}) · transcript: 19 words", listing)
+        self.assertIn(f"id: DDDDDDDDDDD · saved to Watch Later ({since}); no viewing recorded, but YouTube shows it played to 12:34 of 40:00, on a day that is not known · transcript: not fetched yet", listing)
+        self.assertIn(f"id: EEEEEEEEEEE · saved to Watch Later ({since}); no viewing recorded, but YouTube shows it played to the end, on a day that is not known", listing)
+        self.assertLess(listing.index("CCCCCCCCCCC"), listing.index("DDDDDDDDDDD"))
+        self.assertNotIn("Not in this list", listing)
+        paged = self.call("list_watched_videos", saved=True, limit=2)["content"][0]["text"]
+        self.assertIn("More: list_watched_videos(saved=true, offset=2).", paged)
+        self.assertIn("No videos saved to Watch Later match.", self.call("list_watched_videos", saved=True, channel="Kitchen")["content"][0]["text"])
+
+        found = self.call("search_watched_videos", query="knead dough")["content"][0]["text"]
+        self.assertIn('2 videos match "knead dough" (best first; 5 videos in the library, 3 of them saved to Watch Later and not watched).', found)
+        self.assertIn(f"id: CCCCCCCCCCC · saved to Watch Later, not watched ({since})", found)
+        self.assertIn("id: AAAAAAAAAAA · watched 2026-03-01 (0:40 of 33:20)", found)
+        # A day asked for is a day watched, which a saved video does not have.
+        self.assertNotIn("CCCCCCCCCCC", self.call("search_watched_videos", query="knead dough", after="2026-01-01")["content"][0]["text"])
+
+        body = self.call("read_video_transcript", video_id="CCCCCCCCCCC")["content"][0]["text"]
+        self.assertIn(f"The user has this saved to Watch Later, not watched ({since}).\nTranscript (en, captions by the uploader)", body)
+        self.assertIn("[0:00] Bread needs flour, water, salt and yeast.", body)
+
+    def test_agents_are_told_what_saved_means(self):
+        init, tools = self.talk(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        )
+        self.assertIn("never say the user watched it", init["result"]["instructions"])
+        listing = next(tool for tool in tools["result"]["tools"] if tool["name"] == "list_watched_videos")
+        self.assertEqual(listing["inputSchema"]["properties"]["saved"]["type"], "boolean")
 
     def test_a_transcript_that_fits_comes_whole(self):
         body = self.call("read_video_transcript", video_id="AAAAAAAAAAA")["content"][0]["text"]

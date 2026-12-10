@@ -34,8 +34,9 @@ Now watch a video, then ask your AI about it.
 2. A small program on your computer saves the video with its transcript.
 3. Your AI searches those transcripts and reads the whole one it needs.
 
-Videos you watch on a phone or a TV are added from your YouTube history. Your library stays on
-your computer: there is no account and no server.
+Videos you watch on a phone or a TV are added from your YouTube history, and the videos on your
+Watch Later list are added as saved, not watched. Your library stays on your computer: there is
+no account and no server.
 
 ## For technical users
 
@@ -69,13 +70,18 @@ rewind connect           # connects Claude Code, Codex and the Claude desktop ap
   an hour with the browser's own sign-in. That page shows how far a video got, not which
   seconds played, and only about the last month is read. "Other devices" in the popup turns
   it off.
+- Videos on your Watch Later list come from that list's own pages, read the same way: its
+  first hundred every hour, the rest once a day. They are kept with their transcripts as
+  saved, not watched, and your AI is told which is which. Playing one makes it a watched
+  video. A video you forget is not added again from the list. "Watch Later" in the popup
+  turns it off.
 
 ### What agents get
 
 | Tool | What it does |
 | --- | --- |
-| `search_watched_videos` | Finds watched videos by what was said in them, their title or channel. Returns whole videos, not passages. |
-| `list_watched_videos` | Watched videos, newest first, with optional dates and channel. |
+| `search_watched_videos` | Finds watched and saved videos by what was said in them, their title or channel. Returns whole videos, not passages. |
+| `list_watched_videos` | Watched videos, newest first, with optional dates and channel. With `saved`, the Watch Later ones instead. |
 | `read_video_transcript` | The whole transcript with timestamps, and which parts you watched. |
 
 The tools tell the agent to read the full transcript of a relevant video rather than answer
@@ -188,6 +194,7 @@ other machine is unreachable.
 
 ```sh
 rewind list
+rewind list --saved         # on Watch Later and not watched yet
 rewind search sleep caffeine
 rewind show VIDEO_ID        # the whole transcript
 rewind forget VIDEO_ID
@@ -225,7 +232,7 @@ The library is one SQLite file, in `~/Library/Application Support/rewind` on mac
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_*.py'
-node --test extension/tests/ranges.test.mjs extension/tests/history.test.mjs
+node --test extension/tests/*.test.mjs
 FIREFOX=/path/to/firefox node tests/e2e/e2e.mjs firefox      # real browser, local stand-in page
 CHROMIUM=/path/to/chrome node tests/e2e/e2e.mjs chromium
 ```
