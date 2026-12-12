@@ -9,6 +9,7 @@ next time it reads the messages.
 """
 from __future__ import annotations
 
+import re
 import tempfile
 import urllib.error
 import urllib.request
@@ -104,4 +105,30 @@ def fetch_reel(video_id: str, cfg: dict, media_url=None, duration=None, workdir=
                     op.update(status="none", error="the reel is no longer on Instagram, or is private")
                     return op
                 raise fetch.FetchError(f"{first}; Instagram would not give the reel to yt-dlp either ({str(second)[:160]})")
-        return transcribe.transcribe_file(media, op, cfg, folder, lacking="Instagram reels have no captions")
+        try:
+            return transcribe.transcribe_file(media, op, cfg, folder, lacking="Instagram reels have no captions")
+        except fetch.FetchError as exc:
+            if "could not decode" not in str(exc):
+                raise
+            if not has_sound(media):
+                op.update(status="none", error="the reel's video has no sound")
+                return op
+            # Sound this machine cannot decode: the reel's audio alone, through yt-dlp.
+            audio = download_page(video_id, cfg, folder)
+            return transcribe.transcribe_file(audio, op, cfg, folder, lacking="Instagram reels have no captions")
+
+
+SOUND_TRACK = re.compile(rb"hdlr.{8}soun", re.S)
+
+
+def has_sound(path: Path) -> bool:
+    """Whether an MP4 file holds a sound track (a handler box of type "soun"), read in pieces."""
+    tail = b""
+    with open(path, "rb") as source:
+        while True:
+            block = source.read(1 << 22)
+            if not block:
+                return False
+            if SOUND_TRACK.search(tail + block):
+                return True
+            tail = block[-16:]

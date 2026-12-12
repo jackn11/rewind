@@ -197,6 +197,34 @@ class Transcripts(LibraryCase):
         self.assertEqual(op["status"], "ok")
         self.assertEqual(self.heard, [b"audio from the page"])
 
+    def test_a_silent_reel_ends_without_a_transcript_and_other_sound_goes_through_the_page(self):
+        def undecodable(audio, cfg, folder):
+            raise fetch.FetchError("could not decode the audio: Error: Couldn't open input file ('dta?')")
+
+        Server.body = b"\x00\x00\x00\x18ftypisom" + b"hdlr" + b"\x00" * 8 + b"vide" + b" a video with no sound"
+        self.addCleanup(setattr, Server, "body", b"\x00\x00\x00\x18ftypmp42 a small video")
+        with mock.patch.object(transcribe, "transcribe_local", undecodable):
+            op = instagram.fetch_reel(REEL, {"transcribe": "local"}, media_url=self.url)
+        self.assertEqual((op["status"], op["error"]), ("none", "the reel's video has no sound"))
+        # A sound track this machine cannot decode: the reel's audio comes from its page instead.
+        Server.body = b"\x00\x00\x00\x18ftypisom" + b"hdlr" + b"\x00" * 8 + b"soun" + b" sound in another codec"
+        decoded = []
+
+        def first_fails(audio, cfg, folder):
+            if not decoded:
+                decoded.append(audio)
+                raise fetch.FetchError("could not decode the audio: Error: Couldn't open input file ('dta?')")
+            return [[0.0, 2.0, "Heard from the page."]], "en", "mlx-whisper test"
+
+        def page(video_id, cfg, folder):
+            path = Path(folder) / "page.m4a"
+            path.write_bytes(b"audio from the page")
+            return path
+
+        with mock.patch.object(transcribe, "transcribe_local", first_fails), mock.patch.object(instagram, "download_page", page):
+            op = instagram.fetch_reel(REEL, {"transcribe": "local"}, media_url=self.url)
+        self.assertEqual((op["status"], op["segments"][0][2]), ("ok", "Heard from the page."))
+
     def test_an_expired_link_is_not_taken_for_a_deleted_reel(self):
         Server.status = 403
         refusal = fetch.FetchError("This content is unavailable for certain audiences")
