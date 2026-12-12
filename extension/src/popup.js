@@ -2,6 +2,10 @@
 
 const api = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
+// Firefox gives an extension the site access a later version added only when the user agrees,
+// so reading Instagram waits for the user to tick its box.
+const INSTAGRAM_ACCESS = { origins: ['https://www.instagram.com/*'] };
+let instagramAccess = true;
 
 function clock(seconds) {
   const total = Math.max(0, Math.round(seconds || 0));
@@ -54,12 +58,13 @@ function showRecent(videos) {
 
 async function refresh() {
   const state = await api.runtime.sendMessage({ rewind: 'status' });
+  instagramAccess = await api.permissions.contains(INSTAGRAM_ACCESS).catch(() => false);
   $('recording').checked = !state.settings.paused;
   $('min-seconds').value = state.settings.minSeconds;
   $('shorts').checked = state.settings.shorts;
   $('history').checked = state.settings.history;
   $('watch-later').checked = state.settings.watchLater;
-  $('instagram').checked = state.settings.instagram;
+  $('instagram').checked = state.settings.instagram && instagramAccess;
   showProblem(state.problem || '');
   if (state.host) {
     // Videos saved to Watch Later and not watched are counted apart from the watched ones.
@@ -76,7 +81,8 @@ async function refresh() {
     // A helper from before Watch Later says nothing of what it accepts.
     if (state.settings.watchLater && !(state.host.accepts || []).includes('save')) parts.push('update the rewind program for Watch Later');
     else if (state.settings.instagram && !(state.host.accepts || []).includes('share')) parts.push('update the rewind program for Instagram');
-    if (state.settings.instagram && state.instagram && state.instagram.problem) parts.push(`Instagram: ${state.instagram.problem}`);
+    if (state.settings.instagram && !instagramAccess) parts.push('tick Instagram to let Rewind read your chat with yourself');
+    else if (state.settings.instagram && state.instagram && state.instagram.problem) parts.push(`Instagram: ${state.instagram.problem}`);
     $('counts').textContent = parts.join(' · ');
     showRecent(state.host.recent || []);
   } else {
@@ -89,7 +95,17 @@ $('recording').addEventListener('change', (event) => api.storage.local.set({ pau
 $('shorts').addEventListener('change', (event) => api.storage.local.set({ shorts: event.target.checked }));
 $('history').addEventListener('change', (event) => api.storage.local.set({ history: event.target.checked }));
 $('watch-later').addEventListener('change', (event) => api.storage.local.set({ watchLater: event.target.checked }));
-$('instagram').addEventListener('change', (event) => api.storage.local.set({ instagram: event.target.checked }));
+$('instagram').addEventListener('change', (event) => {
+  const on = event.target.checked;
+  api.storage.local.set({ instagram: on });
+  if (!on || instagramAccess) return;
+  // Asked for in the click itself, which is when Firefox allows it. The popup may close while
+  // Firefox asks; the extension starts reading as soon as access is given.
+  api.permissions.request(INSTAGRAM_ACCESS).then((granted) => {
+    instagramAccess = granted;
+    if (!granted) refresh();
+  }, () => refresh());
+});
 $('min-seconds').addEventListener('change', (event) => {
   const value = Math.min(3600, Math.max(5, Math.round(Number(event.target.value) || 30)));
   event.target.value = value;

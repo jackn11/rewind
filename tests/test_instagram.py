@@ -20,7 +20,7 @@ def share(video_id=REEL, message="m1", at="2026-12-10T08:00:00Z", media_url="htt
                "description": "How to fold a fitted sheet in three moves.\n\nAudio: A song by A singer"}
     details.update(video)
     return {"type": "share", "video": {"id": video_id, **details}, "at": at, "message_id": message, "media_url": media_url,
-            "client": {"browser": "firefox", "extension": "0.1.3", "tz": "America/Los_Angeles"}}
+            "client": {"browser": "firefox", "extension": "0.1.4", "tz": "America/Los_Angeles"}}
 
 
 class Sharing(LibraryCase):

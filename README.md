@@ -82,7 +82,8 @@ rewind connect           # connects Claude Code, Codex and the Claude desktop ap
   messages. A reel is kept as seen on the day you sent it; how much of it you watched is not
   known. Reels have no captions, so their transcripts come from the audio and need
   [`transcribe`](#transcripts) set (without it they are kept with no transcript, and
-  `rewind fetch --retry` fetches them once it is set). "Instagram" in the popup turns it off.
+  `rewind fetch --retry` fetches them once it is set). "Instagram" in the popup turns it off;
+  after an update from an earlier version, tick it once so Firefox can ask you for the access.
 
 ### What agents get
 

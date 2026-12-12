@@ -271,6 +271,11 @@ async function instagramMedia(mediaId) {
   return Instagram.details(data && data.items && data.items[0]);
 }
 
+async function instagramAllowed() {
+  const site = new URL(instagramUrl);
+  return api.permissions.contains({ origins: [`${site.protocol}//${site.hostname}/*`] }).catch(() => false);
+}
+
 // Reels the signed-in Instagram account sent to itself. The chat is read from its newest message
 // back until a message read before, all the way back the first time; each new reel's details are
 // asked for once, a few seconds apart.
@@ -281,6 +286,9 @@ async function importInstagram() {
   const state = { at: Date.now(), signedIn: false, chat: false, messages: 0, reels: 0, passedOn: 0, whole: Boolean(before.whole), problem: '' };
   const sent = stored.instagramSent || {};
   try {
+    // Until the user agrees to it (see the popup), there is no access to Instagram.
+    state.access = await instagramAllowed();
+    if (!state.access) return null;
     const host = await native({ type: 'status', recent: 0 });
     if (!Array.isArray(host.accepts) || !host.accepts.includes('share')) throw new Error('the helper program is older than this extension');
     const page = Instagram.tokens(await readPage(`${instagramUrl}/direct/inbox/`, 'Instagram'));
@@ -439,6 +447,11 @@ api.alarms.onAlarm.addListener((alarm) => {
   // Wakes the helper even when nothing new was watched, so a transcript that failed is tried again.
   inOrder(() => native({ type: 'wake' }).catch(() => {}));
 });
+// The user has just agreed to the access Instagram needs.
+api.permissions.onAdded.addListener((added) => {
+  if ((added.origins || []).some((origin) => origin.includes('instagram.com'))) readInstagram();
+});
+
 api.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   if (changes.history && changes.history.newValue !== false) inOrder(importHistory);
