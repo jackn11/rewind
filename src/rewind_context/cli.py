@@ -158,6 +158,8 @@ def _line(video: dict) -> str:
         day = video.get("last_watched_day") or video.get("last_watched_at") or ""
         # "~" marks a time that is how far the video got on another device, not seconds played.
         amount = ("~" if video.get("history_seconds") is not None and not video.get("watched_ranges") else "") + text.fmt_time(video["watched_seconds"])
+        if video.get("shared_at") and not video["watched_seconds"]:
+            amount = "sent"  # an Instagram reel sent to oneself: seen, for how long is not known
     if video.get("duration"):
         amount += f"/{text.fmt_time(video['duration'])}"
     mark = {"ok": "T", "pending": "…", "none": "-", "error": "!"}.get(video["transcript_status"], "?")
@@ -304,11 +306,11 @@ def main(argv=None) -> int:
     p.set_defaults(func=cmd_search)
 
     p = sub.add_parser("show", help="print a video's whole transcript")
-    p.add_argument("video", help="video id or YouTube link")
+    p.add_argument("video", help="video id, or a YouTube or Instagram link")
     p.set_defaults(func=cmd_show)
 
     p = sub.add_parser("forget", help="remove a video from the library")
-    p.add_argument("video", help="video id or YouTube link")
+    p.add_argument("video", help="video id, or a YouTube or Instagram link")
     p.set_defaults(func=cmd_forget)
 
     p = sub.add_parser("fetch", help="fetch transcripts that are waiting, now")

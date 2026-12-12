@@ -184,6 +184,57 @@ function laterWatchPage(signedIn, id) {
   return pageOf(true, { contents: { twoColumnWatchNextResults: { playlist: { playlist: { playlistId: 'WL', totalVideos: LATER.length + 1, contents: rows } } } } });
 }
 
+// The stand-in for Instagram: the signed-in account's messages, where its chat with itself holds
+// two reels and a note, and another chat holds a reel from a friend.
+const ME = '900000000000001';
+const instagramQueries = [];
+const instagramMedia = [];
+let instagramListed = false;
+function igPage(signedIn) {
+  return signedIn
+    ? '<!doctype html><script>{"USER_ID":"0"}["DTSGInitialData",[],{"token":"NAf-test:1"},1]["LSD",[],{"token":"lsd-test"},2]{"actorID":"17800000000000001","viewer_igid":"4242"}</script>'
+    : '<!doctype html><title>Instagram</title><a href="/accounts/login/">Log in</a>';
+}
+function igMessage(id, at, xma, sender = ME) {
+  return { cursor: `c-${id}`, node: { id: `n-${id}`, message_id: id, sender_fbid: sender, timestamp_ms: String(at), text_body: xma ? null : 'a note to self',
+    content: xma ? { __typename: 'SlideMessageXMAContent', xma } : { __typename: 'SlideMessageTextContent' } } };
+}
+const igReel = (code, mediaId, owner) => ({ __typename: 'SlideMessagePortraitXMA', header_title_text: owner, target_id: mediaId, target_url: `https://www.instagram.com/reel/${code}/?id=${mediaId}_7` });
+const igThread = (edges, more) => ({ thread_fbid: 'SELF', is_group: false, viewer: { interop_messaging_user_fbid: ME },
+  slide_messages: { edges, page_info: { end_cursor: more ? 'older-1' : null, has_next_page: more, has_previous_page: false } } });
+function igAnswer(form) {
+  const name = form.get('fb_api_req_friendly_name');
+  const vars = JSON.parse(form.get('variables') || '{}');
+  if (name === 'PolarisDirectInboxQuery') {
+    return { data: { viewer: { threads: { edges: [
+      { node: { thread_fbid: 'FRIEND', is_group: false, usersWithoutViewer: [{ id: 'a friend' }] } },
+      { node: { thread_fbid: 'SELF', is_group: false, usersWithoutViewer: [] } },
+    ] } } } };
+  }
+  if (name === 'IGDThreadDetailQuery' && vars.thread_fbid === 'SELF') {
+    return { data: { get_slide_thread_nullable: { as_ig_direct_thread: igThread([
+      igMessage('m3', Date.UTC(2026, 0, 6, 18), igReel('TESTreel001', '111', 'tidyhome')),
+      igMessage('m2', Date.UTC(2026, 0, 5, 18), null),
+    ], true) } } };
+  }
+  if (name === 'IGDMessageListOffMsysQuery' && vars.id === 'SELF' && vars.after === 'older-1') {
+    return { data: { fetch__SlideThread: { as_ig_direct_thread: igThread([
+      igMessage('m1', Date.UTC(2026, 0, 4, 18), igReel('TESTphoto01', '222', 'someone')),
+      igMessage('m0', Date.UTC(2026, 0, 3, 18), igReel('TESTreel002', '333', 'cooking')),
+    ], false) } } };
+  }
+  return { errors: [{ message: `no stand-in answer for ${name}` }] };
+}
+function igMediaInfo(id) {
+  if (id === '222') return { items: [{ media_type: 1, image_versions2: {} }] };
+  const reels = {
+    111: { video_duration: 42.5, caption: { text: 'How to fold a fitted sheet #home' }, user: { username: 'tidyhome', full_name: 'Tidy Home' } },
+    333: { video_duration: 61, caption: null, user: { username: 'cooking', full_name: '' } },
+  };
+  if (!reels[id]) return null;
+  return { items: [{ media_type: 2, product_type: 'clips', video_versions: [{ width: 360, height: 640, url: `https://cdn.invalid/${id}.mp4` }], ...reels[id] }] };
+}
+
 trace('starting the page server');
 const server = createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
@@ -200,6 +251,32 @@ const server = createServer((req, res) => {
     historyRequests.push(cookie);
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     res.end(historyPage(/\bSID=signed-in\b/.test(cookie)));
+    return;
+  }
+  if (url.pathname === '/direct/inbox/') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(igPage(instagramListed && signedIn));
+    return;
+  }
+  if (url.pathname === '/api/graphql' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const form = new URLSearchParams(body);
+      instagramQueries.push({ name: form.get('fb_api_req_friendly_name'), origin: req.headers.origin || '', signedIn, lsd: req.headers['x-fb-lsd'] || '', dtsg: form.get('fb_dtsg') });
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
+      // Like Instagram, a query that does not come from Instagram's own pages is turned away.
+      if (req.headers.origin !== 'https://www.instagram.com' || !signedIn) res.end('for (;;);{"error":1357004,"errorSummary":"Sorry, something went wrong"}');
+      else res.end(JSON.stringify(igAnswer(form)));
+    });
+    return;
+  }
+  const media = /^\/api\/v1\/media\/(\w+)\/info\/$/.exec(url.pathname);
+  if (media) {
+    instagramMedia.push(media[1]);
+    const info = signedIn ? igMediaInfo(media[1]) : null;
+    res.writeHead(info ? 200 : 400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(info || { message: 'Invalid media_id', status: 'fail' }));
     return;
   }
   if (url.pathname === '/clip.wav') {
@@ -223,10 +300,11 @@ const server = createServer((req, res) => {
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
-// The test copy reads the stand-in's history and Watch Later pages instead of YouTube's.
+// The test copy reads the stand-in's history and Watch Later pages instead of YouTube's, and the
+// stand-in's messages instead of Instagram's.
 appendFileSync(
   join(extension, 'background.js'),
-  `\nhistoryUrl = ${JSON.stringify(`${base}/feed/history`)};\nsavedUrl = ${JSON.stringify(`${base}/playlist?list=WL`)};\nsavedWatchUrl = ${JSON.stringify(`${base}/watch`)};\n`,
+  `\nhistoryUrl = ${JSON.stringify(`${base}/feed/history`)};\nsavedUrl = ${JSON.stringify(`${base}/playlist?list=WL`)};\nsavedWatchUrl = ${JSON.stringify(`${base}/watch`)};\ninstagramUrl = ${JSON.stringify(base)};\n`,
 );
 
 // ---- drivers: WebDriver BiDi for Firefox, the DevTools protocol for Chromium
@@ -582,6 +660,47 @@ try {
     await browser.reload(popup);
     const counted = await until(() => browser.evaluate(popup, 'document.getElementById("counts").textContent'), (text) => text.includes('Watch Later'));
     check('the popup counts them apart', counted.startsWith(`${watchedBefore} videos · 7 from Watch Later`), counted);
+
+    // Instagram: the account's chat with itself holds two reels, a photo and a note. Switching the
+    // setting off and on reads it at once.
+    const readInstagram = async () => {
+      const before = ((await browser.evaluate(popup, `${storage}.get("instagramState").then((stored) => stored.instagramState || null)`)) || {}).at || 0;
+      await sleep(5);
+      await browser.evaluate(popup, '(document.getElementById("instagram").click(), true)');
+      await sleep(300);
+      await browser.evaluate(popup, '(document.getElementById("instagram").click(), true)');
+      return until(() => browser.evaluate(popup, `${storage}.get("instagramState").then((stored) => stored.instagramState || null)`), (read) => read && read.at > before && (read.passedOn > 0 || read.problem || !read.signedIn || read.messages > 0), 20000);
+    };
+    check('nothing came from Instagram before it was signed in', !dump().videos.some((video) => video.id.startsWith('ig:')) && instagramQueries.length === 0, JSON.stringify(instagramQueries));
+    instagramListed = true;
+    const reels = await readInstagram();
+    check(
+      'the chat with oneself is found and read to its start, with Instagram\'s origin',
+      Boolean(reels) && reels.signedIn && reels.chat && reels.messages === 4 && reels.passedOn === 2 && !reels.problem
+        && instagramQueries.map((query) => query.name).join() === 'PolarisDirectInboxQuery,IGDThreadDetailQuery,IGDMessageListOffMsysQuery'
+        && instagramQueries.every((query) => query.origin === 'https://www.instagram.com' && query.lsd === 'lsd-test' && query.dtsg === 'NAf-test:1'),
+      JSON.stringify([reels, instagramQueries]),
+    );
+    check('each reel and post is asked about once, and a photo is not kept', instagramMedia.join() === '111,222,333' && !videoRow('ig:TESTphoto01'), JSON.stringify(instagramMedia));
+    const sheet = videoRow('ig:TESTreel001') || {};
+    check(
+      'a reel is kept as seen when it was sent, with its details',
+      sheet.title === 'How to fold a fitted sheet' && sheet.channel === 'Tidy Home (@tidyhome)' && sheet.duration === 42.5 && sheet.kind === 'reel'
+        && sheet.shared_at === '2026-01-06T18:00:00Z' && sheet.watched_seconds === 0 && sheet.url === 'https://www.instagram.com/reel/TESTreel001/'
+        && sheet.media_url === 'https://cdn.invalid/111.mp4',
+      JSON.stringify(sheet),
+    );
+    check('a reel with no caption is named for who posted it', (videoRow('ig:TESTreel002') || {}).title === 'Reel by @cooking', JSON.stringify(videoRow('ig:TESTreel002')));
+    const reelsAgain = await readInstagram();
+    check(
+      'read again, only the newest page is asked for and nothing is passed on twice',
+      Boolean(reelsAgain) && reelsAgain.passedOn === 0 && reelsAgain.messages === 2 && instagramMedia.length === 3 && instagramQueries.length === 4
+        && dump().sessions.filter((session) => session.source === 'shared').length === 2,
+      JSON.stringify([reelsAgain, instagramQueries.length, instagramMedia.length]),
+    );
+    await browser.reload(popup);
+    const countedReels = await until(() => browser.evaluate(popup, 'document.getElementById("counts").textContent'), (text) => text.includes('Instagram'));
+    check('the popup counts the reels apart', countedReels.startsWith(`${watchedBefore} videos · 7 from Watch Later · 2 Instagram reels`), countedReels);
 
     // The helper program goes away: reports wait in the extension and arrive when it is back.
     renameSync(manifestPath, `${manifestPath}.away`);

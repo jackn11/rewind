@@ -31,13 +31,15 @@ function showRecent(videos) {
   for (const video of videos) {
     const item = document.createElement('li');
     const link = document.createElement('a');
-    link.href = `https://www.youtube.com/watch?v=${video.id}`;
+    link.href = video.url || `https://www.youtube.com/watch?v=${video.id}`;
     link.target = '_blank';
     link.rel = 'noreferrer';
     link.textContent = video.title;
     link.title = video.channel ? `${video.title} — ${video.channel}` : video.title;
     const amount = document.createElement('span');
-    amount.textContent = video.duration ? `${clock(video.watched_seconds)} / ${clock(video.duration)}` : clock(video.watched_seconds);
+    // A reel sent to oneself was seen, but how much of it is not known.
+    const watched = video.shared && !video.watched_seconds ? 'sent' : clock(video.watched_seconds);
+    amount.textContent = video.duration ? `${watched} / ${clock(video.duration)}` : watched;
     const forget = document.createElement('button');
     forget.textContent = '×';
     forget.title = 'Forget this video';
@@ -57,19 +59,24 @@ async function refresh() {
   $('shorts').checked = state.settings.shorts;
   $('history').checked = state.settings.history;
   $('watch-later').checked = state.settings.watchLater;
+  $('instagram').checked = state.settings.instagram;
   showProblem(state.problem || '');
   if (state.host) {
     // Videos saved to Watch Later and not watched are counted apart from the watched ones.
     const saved = state.host.saved || 0;
-    const watched = state.host.videos - saved;
+    const reels = state.host.reels || 0;
+    const watched = state.host.videos - saved - reels;
     const parts = [`${watched} video${watched === 1 ? '' : 's'}`];
     if (saved) parts.push(`${saved} from Watch Later`);
+    if (reels) parts.push(`${reels} Instagram reel${reels === 1 ? '' : 's'}`);
     if (state.host.pending) parts.push(`${state.host.pending} waiting for a transcript`);
     const signedOut = (wanted, read) => wanted && read && !read.signedIn && !read.problem;
     const missing = [signedOut(state.settings.history, state.history) && 'other devices', signedOut(state.settings.watchLater, state.saved) && 'Watch Later'].filter(Boolean);
     if (missing.length) parts.push(`sign in to YouTube here for ${missing.join(' and ')}`);
     // A helper from before Watch Later says nothing of what it accepts.
     if (state.settings.watchLater && !(state.host.accepts || []).includes('save')) parts.push('update the rewind program for Watch Later');
+    else if (state.settings.instagram && !(state.host.accepts || []).includes('share')) parts.push('update the rewind program for Instagram');
+    if (state.settings.instagram && state.instagram && state.instagram.problem) parts.push(`Instagram: ${state.instagram.problem}`);
     $('counts').textContent = parts.join(' · ');
     showRecent(state.host.recent || []);
   } else {
@@ -82,6 +89,7 @@ $('recording').addEventListener('change', (event) => api.storage.local.set({ pau
 $('shorts').addEventListener('change', (event) => api.storage.local.set({ shorts: event.target.checked }));
 $('history').addEventListener('change', (event) => api.storage.local.set({ history: event.target.checked }));
 $('watch-later').addEventListener('change', (event) => api.storage.local.set({ watchLater: event.target.checked }));
+$('instagram').addEventListener('change', (event) => api.storage.local.set({ instagram: event.target.checked }));
 $('min-seconds').addEventListener('change', (event) => {
   const value = Math.min(3600, Math.max(5, Math.round(Number(event.target.value) || 30)));
   event.target.value = value;

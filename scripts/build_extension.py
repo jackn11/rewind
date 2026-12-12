@@ -38,7 +38,7 @@ def manifest(target: str, also_match) -> dict:
         for script in data["content_scripts"]:
             script["matches"] += also_match
     if target == "firefox":
-        data["background"] = {"scripts": ["lib/ranges.js", "lib/history.js", "lib/saved.js", "background.js"]}
+        data["background"] = {"scripts": ["lib/ranges.js", "lib/history.js", "lib/saved.js", "lib/instagram.js", "background.js"]}
         data["browser_specific_settings"] = {
             "gecko": {
                 "id": FIREFOX_ID,

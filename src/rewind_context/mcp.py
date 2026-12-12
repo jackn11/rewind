@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 from . import __version__, text
@@ -20,11 +21,13 @@ PART_CHARS = int(os.environ.get("REWIND_PART_CHARS") or 60_000)
 
 INSTRUCTIONS = """\
 Rewind is the user's own library of YouTube videos they have watched (30 seconds or more of \
-each), with each video's full transcript. It also holds the videos on their Watch Later list.
+each), with each video's full transcript. It also holds the videos on their Watch Later list, \
+and the Instagram reels they sent to themselves in an Instagram message.
 
 Use it whenever the user asks about a topic that a video they watched may cover, refers to \
 something they saw or heard in a video ("that talk about...", "the podcast where..."), or asks \
-what they have been watching. Search first; the user does not need to mention YouTube.
+what they have been watching. Search first; the user does not need to mention YouTube or \
+Instagram.
 
 Search goes by the words of your query and by its meaning, so ask it the way the user asked \
 you, or name the subject; a video worded differently is still found. Results only point to \
@@ -34,9 +37,12 @@ read_video_transcript, every part of it, before you answer from it. Do not answe
 summary or the excerpts.
 
 Say which video an answer comes from, with a link to the moment (the transcript shows each \
-paragraph's time; link as https://youtu.be/VIDEO_ID?t=SECONDS). Each video says how much of it \
-the user actually watched; they may not have seen the part you quote. "From YouTube's history" \
-means it was watched on another device (a phone, a TV): only the day and how far it got are known.
+paragraph's time; link as https://youtu.be/VIDEO_ID?t=SECONDS). An Instagram reel (an id that \
+starts with "ig:") has no links to a moment: give the link its transcript shows. Each video says \
+how much of it the user actually watched; they may not have seen the part you quote. "From \
+YouTube's history" means it was watched on another device (a phone, a TV): only the day and how \
+far it got are known. "Sent to themselves on Instagram" means they saw the reel and sent it to \
+themselves on that day; how much of it they watched is not known.
 
 "Saved to Watch Later, not watched" marks a video the user chose to watch and has not seen. \
 Its transcript is here like any other and can answer a question, but never say the user \
@@ -48,7 +54,8 @@ TOOLS = [
     {
         "name": "search_watched_videos",
         "description": (
-            "Search the YouTube videos the user has watched, and the ones they saved to Watch Later: "
+            "Search the YouTube videos the user has watched, the ones they saved to Watch Later, and the "
+            "Instagram reels they sent to themselves: "
             "titles, channels, descriptions and full transcripts, by the query's words and by its "
             "meaning. Returns the best-matching videos, each with its id, when and how much of it the "
             "user watched (or that it is only saved, not watched), a short summary where one exists, "
@@ -73,8 +80,8 @@ TOOLS = [
     {
         "name": "list_watched_videos",
         "description": (
-            "List the YouTube videos the user has watched, newest first, with titles, channels, dates and "
-            "how much of each they watched. Use it for 'what have I watched lately' and to look through "
+            "List the YouTube videos the user has watched and the Instagram reels they sent to themselves, "
+            "newest first, with titles, channels, dates and how much of each they watched. Use it for 'what have I watched lately' and to look through "
             "titles when a search finds nothing. With saved=true it lists instead the videos on their "
             "Watch Later list that they have not watched, for 'what is on my Watch Later' or 'what should "
             "I watch next'."
@@ -95,7 +102,8 @@ TOOLS = [
     {
         "name": "read_video_transcript",
         "description": (
-            "Read the full transcript of a video the user watched or saved to Watch Later, with a time "
+            "Read the full transcript of a video the user watched, saved to Watch Later or sent to "
+            "themselves on Instagram, with a time "
             "at the start of each paragraph, plus what the video is and which parts the user watched. "
             "A long transcript "
             "comes in parts: the result says 'part 1 of N', and you must call again with part=2 and so "
@@ -104,7 +112,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "video_id": {"type": "string", "description": "The 11-character YouTube video id from a search or list result, or a YouTube link."},
+                "video_id": {"type": "string", "description": "The video's id from a search or list result (11 characters for YouTube, ig: and a code for an Instagram reel), or its YouTube or Instagram link."},
                 "part": {"type": "integer", "minimum": 1, "description": "Which part to read. Default 1."},
             },
             "required": ["video_id"],
@@ -160,11 +168,18 @@ def _watched(video: dict) -> str:
         if played:
             return f"saved to Watch Later ({since}); no viewing recorded, but {played}"
         return f"saved to Watch Later, not watched ({since})"
-    amount = _amount(video)
     first = _date(video.get("first_watched_day") or video.get("first_watched_at"))
     last = _date(video.get("last_watched_day") or video.get("last_watched_at"))
     when = last if first == last else f"{first} to {last}"
-    return f"watched {when} ({amount})"
+    if only_sent(video):
+        length = f"; it is {text.fmt_time(video['duration'])} long" if video.get("duration") else ""
+        return f"sent to themselves on Instagram {when} (they saw it, but how much of it they watched is not known{length})"
+    return f"watched {when} ({_amount(video)})"
+
+
+def only_sent(video: dict) -> bool:
+    """An Instagram reel sent to oneself, with no seconds of it known to have been played."""
+    return bool(video.get("shared_at")) and not video.get("watched_seconds")
 
 
 def _transcript_note(video: dict) -> str:
@@ -251,6 +266,11 @@ def format_list(store: Store, args: dict) -> str:
 
 def parse_video_id(value) -> str:
     value = str(value or "").strip()
+    reel = re.search(r"instagram\.com/(?:reels?|p)/([\w-]{5,80})", value)
+    if reel:
+        return f"ig:{reel.group(1)}"
+    if value.startswith("ig:"):
+        return value.split("?")[0].rstrip("/")
     for marker in ("v=", "youtu.be/", "/shorts/", "/live/", "/embed/"):
         if marker in value:
             value = value.split(marker, 1)[1]

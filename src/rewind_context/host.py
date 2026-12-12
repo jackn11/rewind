@@ -17,7 +17,7 @@ MAX_REPLY = 900_000  # browsers refuse replies over 1 MB
 
 # The records an extension may send. The status reply names them, so that a newer extension
 # does not send a kind this program would refuse.
-ACCEPTS = ("watch", "forget", "save")
+ACCEPTS = ("watch", "forget", "save", "share")
 
 
 def read_message(stream):
@@ -59,7 +59,7 @@ def start_worker() -> None:
 def recent(store: Store, limit: int = 5) -> list:
     return [
         {
-            "id": v["id"], "title": v["title"] or v["id"], "channel": v["channel"],
+            "id": v["id"], "url": v["url"], "title": v["title"] or v["id"], "channel": v["channel"], "shared": bool(v.get("shared_at")),
             "last_watched_at": v["last_watched_at"], "watched_seconds": v["watched_seconds"],
             "duration": v["duration"], "transcript": v["transcript_status"],
         }
@@ -74,7 +74,8 @@ def handle(store: Store, message: dict, cfg: dict) -> dict:
         return {
             "ok": True, "version": __version__, "home": str(paths.home()),
             "videos": stats["videos"], "saved": stats["saved"], "with_transcript": stats["with_transcript"],
-            "pending": stats["pending"], "recent": recent(store, int(message.get("recent") or 5)),
+            "pending": stats["pending"], "reels": stats["reels"], "relink": store.needs_media_url(),
+            "recent": recent(store, int(message.get("recent") if message.get("recent") is not None else 5)),
             "accepts": list(ACCEPTS),
         }
     if kind in ACCEPTS:
@@ -91,7 +92,7 @@ def handle(store: Store, message: dict, cfg: dict) -> dict:
         for op in message.get("ops") or []:
             try:
                 if not isinstance(op, dict) or op.get("type") not in ACCEPTS:
-                    raise StoreError("only watch, save and forget records can be sent together")
+                    raise StoreError("only watch, save, share and forget records can be sent together")
                 store.apply(op, queue=bool(cfg.get("forward_command")))
                 applied += 1
             except StoreError as exc:  # one bad record must not hold back the rest

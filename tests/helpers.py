@@ -37,7 +37,7 @@ def save(video_id="AAAAAAAAAAA", at="2026-03-10T18:00:00Z", place=1, position=No
     """A video as the Watch Later list has it: where it stood when the list was read at `at`."""
     op = {
         "type": "save", "video": {"id": video_id, **video}, "at": at, "place": place,
-        "client": {"browser": "firefox", "extension": "0.1.2", "tz": "America/Los_Angeles"},
+        "client": {"browser": "firefox", "extension": "0.1.3", "tz": "America/Los_Angeles"},
     }
     if position is not None:
         op["position"] = position

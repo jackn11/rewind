@@ -233,36 +233,51 @@ def transcribe_api(audio: Path, cfg: dict, folder: Path):
 
 # ---- entry --------------------------------------------------------------------------------
 
-def transcribe_video(video_id: str, op: dict, cfg: dict, workdir=None) -> dict:
-    """Finish the transcript op for a video that has no captions."""
+def transcribe_file(audio: Path, op: dict, cfg: dict, folder: Path, lacking: str = "no captions") -> dict:
+    """Finish a transcript op from a downloaded audio or video file. `lacking` says why the
+    audio is being transcribed, for the reason given when that gives nothing."""
     mode = cfg.get("transcribe")
-    duration = (op.get("meta") or {}).get("duration") or 0
+    try:
+        if mode == "local":
+            segments, language, source = transcribe_local(audio, cfg, folder)
+        elif mode == "api":
+            segments, language, source = transcribe_api(audio, cfg, folder)
+        else:
+            raise CannotTranscribe(f"unknown transcribe setting: {mode!r}")
+    except CannotTranscribe as exc:
+        op.update(status="none", error=f"{lacking}; {exc}")
+        return op
+    segments = text.normalize_segments(segments)
+    if not segments:
+        op.update(status="none", error=f"{lacking}, and no speech was found in the audio")
+        return op
+    op.update(status="ok", lang=language, kind="speech-model", source=source, segments=segments)
+    return op
+
+
+def over_limit(duration, cfg: dict) -> str:
+    """Why a video is too long to transcribe under "transcribe_max_minutes", or ""."""
     limit = float(cfg.get("transcribe_max_minutes") or 0)
-    if limit and duration > limit * 60:
-        op.update(status="none", error=f"no captions, and at {text.fmt_time(duration)} it is over the {limit:g}-minute limit for transcribing")
+    if limit and (duration or 0) > limit * 60:
+        return f"at {text.fmt_time(duration)} it is over the {limit:g}-minute limit for transcribing"
+    return ""
+
+
+def transcribe_video(video_id: str, op: dict, cfg: dict, workdir=None) -> dict:
+    """Finish the transcript op for a YouTube video that has no captions."""
+    mode = cfg.get("transcribe")
+    too_long = over_limit((op.get("meta") or {}).get("duration"), cfg)
+    if too_long:
+        op.update(status="none", error=f"no captions, and {too_long}")
         return op
     try:
         with tempfile.TemporaryDirectory(dir=workdir or fetch.cache_dir()) as tmp:
             folder = Path(tmp)
             audio = download_audio(video_id, cfg, folder, smallest=(mode == "api"))
-            if mode == "local":
-                segments, language, source = transcribe_local(audio, cfg, folder)
-            elif mode == "api":
-                segments, language, source = transcribe_api(audio, cfg, folder)
-            else:
-                raise CannotTranscribe(f"unknown transcribe setting: {mode!r}")
-    except CannotTranscribe as exc:
-        op.update(status="none", error=f"no captions; {exc}")
-        return op
+            return transcribe_file(audio, op, cfg, folder)
     except fetch.FetchError as exc:
         if not fetch.gone(str(exc)):
             raise
         # An age-restricted video, say: YouTube lists it but gives its audio only to a signed-in viewer.
         op.update(status="none", error=f"no captions, and the audio cannot be had: {fetch.why_gone(str(exc))}")
         return op
-    segments = text.normalize_segments(segments)
-    if not segments:
-        op.update(status="none", error="no captions, and no speech was found in the audio")
-        return op
-    op.update(status="ok", lang=language, kind="speech-model", source=source, segments=segments)
-    return op

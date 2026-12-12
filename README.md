@@ -35,8 +35,9 @@ Now watch a video, then ask your AI about it.
 3. Your AI searches those transcripts and reads the whole one it needs.
 
 Videos you watch on a phone or a TV are added from your YouTube history, and the videos on your
-Watch Later list are added as saved, not watched. Your library stays on your computer: there is
-no account and no server.
+Watch Later list are added as saved, not watched. Instagram reels you send to yourself in an
+Instagram message are added too. Your library stays on your computer: there is no account and
+no server.
 
 ## For technical users
 
@@ -75,6 +76,13 @@ rewind connect           # connects Claude Code, Codex and the Claude desktop ap
   saved, not watched, and your AI is told which is which. Playing one makes it a watched
   video. A video you forget is not added again from the list. "Watch Later" in the popup
   turns it off.
+- Instagram reels come from your chat with yourself on Instagram (message yourself a reel
+  from the app's Share button). The extension reads that one chat once an hour with the
+  browser's own Instagram sign-in, all the way back the first time, and nothing else in your
+  messages. A reel is kept as seen on the day you sent it; how much of it you watched is not
+  known. Reels have no captions, so their transcripts come from the audio and need
+  [`transcribe`](#transcripts) set (without it they are kept with no transcript, and
+  `rewind fetch --retry` fetches them once it is set). "Instagram" in the popup turns it off.
 
 ### What agents get
 
@@ -82,7 +90,7 @@ rewind connect           # connects Claude Code, Codex and the Claude desktop ap
 | --- | --- |
 | `search_watched_videos` | Finds watched and saved videos by what was said in them, their title or channel. Returns whole videos, not passages. |
 | `list_watched_videos` | Watched videos, newest first, with optional dates and channel. With `saved`, the Watch Later ones instead. |
-| `read_video_transcript` | The whole transcript with timestamps, and which parts you watched. |
+| `read_video_transcript` | The whole transcript with timestamps, and which parts you watched. Takes a video id or a YouTube or Instagram link. |
 
 The tools tell the agent to read the full transcript of a relevant video rather than answer
 from an excerpt.
@@ -90,7 +98,8 @@ from an excerpt.
 ### Transcripts
 
 Captions come from YouTube through [yt-dlp](https://github.com/yt-dlp/yt-dlp), in the language
-the video was made in. A video without captions can be transcribed from its audio:
+the video was made in. A video without captions, and every Instagram reel, can be transcribed
+from its audio:
 
 ```sh
 rewind config transcribe local    # a Whisper model on this computer

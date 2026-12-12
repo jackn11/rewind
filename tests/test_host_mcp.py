@@ -40,7 +40,7 @@ class NativeHost(LibraryCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         first, saved, second, unknown = unframe(result.stdout)
         self.assertEqual((first["ok"], first["videos"], first["saved"]), (True, 0, 0))
-        self.assertEqual(first["accepts"], ["watch", "forget", "save"])
+        self.assertEqual(first["accepts"], ["watch", "forget", "save", "share"])
         self.assertEqual(saved, {"ok": True, "video_id": "AAAAAAAAAAA", "new": True})
         self.assertEqual((second["videos"], second["recent"][0]["title"]), (1, "Baking bread"))
         self.assertFalse(unknown["ok"])

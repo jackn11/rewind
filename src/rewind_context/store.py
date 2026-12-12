@@ -6,6 +6,7 @@ replays them on another machine. Applying the same op twice leaves the library u
 
     {"type": "watch", "video": {...}, "session": {...}, "client": {...}}
     {"type": "save", "video": {...}, "at": ..., "place": ..., "position": ..., "client": {...}}
+    {"type": "share", "video": {...}, "at": ..., "message_id": "...", "media_url": "...", "client": {...}}
     {"type": "transcript", "video_id": "...", "status": "ok" | "none" | "error", ...}
     {"type": "forget", "video_id": "..."}
 
@@ -17,6 +18,11 @@ A save is a video on the account's Watch Later list: when the list was read ("at
 video stood on it ("place") and how far YouTube shows it played ("position"), if at all. It is
 not a viewing: the video is kept with its transcript, marked as saved, until a watch session
 makes it a watched one.
+
+A share is an Instagram reel the user sent to themselves in an Instagram message: when it was
+sent ("at") and which message it was. They saw it, but how much of it is not known. Its id is
+"ig:" and the reel's code, and its transcript comes from its audio ("media_url" is where the
+video file was when the message was read; Instagram's links last a few days).
 """
 from __future__ import annotations
 
@@ -29,9 +35,10 @@ from pathlib import Path
 
 from . import paths, text
 
-VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+# A YouTube video's id, or "ig:" and an Instagram reel's code.
+VIDEO_ID = re.compile(r"^(?:[A-Za-z0-9_-]{11}|ig:[A-Za-z0-9_-]{5,80})$")
 DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # How long to wait before trying a video's captions again, by attempt number.
 RETRY_MINUTES = [2, 10, 60, 360, 1440, 1440, 2880, 5760]
@@ -87,6 +94,9 @@ CREATE TABLE IF NOT EXISTS videos (
     saved_day TEXT,
     saved_place INTEGER,
     saved_position REAL,
+    shared_at TEXT,
+    shared_day TEXT,
+    media_url TEXT,
     transcript_status TEXT NOT NULL DEFAULT 'pending',
     transcript_lang TEXT,
     transcript_kind TEXT,
@@ -172,6 +182,9 @@ ADDED_COLUMNS = [
     ("videos", "saved_day", "TEXT"),
     ("videos", "saved_place", "INTEGER"),
     ("videos", "saved_position", "REAL"),
+    ("videos", "shared_at", "TEXT"),
+    ("videos", "shared_day", "TEXT"),
+    ("videos", "media_url", "TEXT"),
 ]
 
 FTS_SCHEMA = """
@@ -244,7 +257,14 @@ def day_noon(day: str, tz=None) -> str:
     return moment.replace(tzinfo=zone).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def is_instagram(video_id) -> bool:
+    return str(video_id or "").startswith("ig:")
+
+
 def video_url(video_id: str, at=None) -> str:
+    """The video's page. A YouTube link can start at a moment; an Instagram reel's cannot."""
+    if is_instagram(video_id):
+        return f"https://www.instagram.com/reel/{video_id[3:]}/"
     url = f"https://www.youtube.com/watch?v={video_id}"
     return f"{url}&t={int(at)}s" if at else url
 
@@ -294,7 +314,7 @@ class Store:
             raise StoreError("an op must be a JSON object")
         kind = op.get("type")
         handler = {
-            "watch": self._apply_watch, "save": self._apply_save,
+            "watch": self._apply_watch, "save": self._apply_save, "share": self._apply_share,
             "transcript": self._apply_transcript, "forget": self._apply_forget,
             "embedding": self._apply_embedding, "summary": self._apply_summary,
             "summary_vector": self._apply_summary_vector,
@@ -312,7 +332,7 @@ class Store:
 
     def _check_id(self, video_id) -> str:
         if not isinstance(video_id, str) or not VIDEO_ID.match(video_id):
-            raise StoreError(f"not a YouTube video id: {video_id!r}")
+            raise StoreError(f"not a YouTube video id or an Instagram reel's: {video_id!r}")
         return video_id
 
     def _ensure_video(self, video_id: str, now: str) -> bool:
@@ -437,17 +457,68 @@ class Store:
             self._reindex(video_id)
         return {"ok": True, "video_id": video_id, "new": created}
 
+    def _apply_share(self, op: dict) -> dict:
+        """An Instagram reel the user sent to themselves. Each message is a viewing of which only
+        the time is known; the reel's details and where its video file is come with it."""
+        video = op.get("video") or {}
+        video_id = self._check_id(video.get("id"))
+        if not is_instagram(video_id):
+            raise StoreError("a share op is for an Instagram reel (an id that starts with ig:)")
+        message = str(op.get("message_id") or "")[:120]
+        at = _iso(op.get("at"))
+        if not message or not at:
+            raise StoreError("a share op needs message_id and at")
+        now = now_iso()
+        # A reel that was forgotten comes back only when it is sent again after that.
+        forgotten = self._forgotten_at(video_id)
+        if forgotten and at <= forgotten:
+            return {"ok": True, "video_id": video_id, "new": False, "ignored": "forgotten"}
+        created = self._ensure_video(video_id, now)
+        row = self.db.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
+        changes = self._details_from_page(row, video)
+        description = str(video.get("description") or "").strip()
+        if description and description != row["description"] and not row["meta_final"]:
+            changes["description"] = description
+        if row["kind"] != "reel":
+            changes["kind"] = "reel"
+        media_url = op.get("media_url")
+        if isinstance(media_url, str) and media_url.startswith("https://") and media_url != row["media_url"]:
+            changes["media_url"] = media_url
+            # A fresh link is what a reel whose old link had expired was waiting for.
+            if row["transcript_status"] in ("pending", "error"):
+                changes.update(transcript_status="pending", transcript_next_at=now)
+                if row["transcript_status"] == "error":
+                    changes["transcript_attempts"] = 0
+        if changes:
+            changes["updated_at"] = now
+            sets = ", ".join(f"{name} = ?" for name in changes)
+            self.db.execute(f"UPDATE videos SET {sets} WHERE id = ?", (*changes.values(), video_id))
+        client = op.get("client") or {}
+        tz = str(client.get("tz") or "")[:64]
+        self.db.execute(
+            "INSERT INTO sessions (id, video_id, started_at, updated_at, seconds, ranges, browser, tz, source, position, day) "
+            "VALUES (?, ?, ?, ?, 0, '[]', ?, ?, 'shared', NULL, ?) "
+            "ON CONFLICT(id) DO UPDATE SET browser = excluded.browser, tz = excluded.tz",
+            (f"share:{message}", video_id, at, at, str(client.get("browser") or ""), tz, local_day(at, tz)),
+        )
+        self._refresh_watch_totals(video_id, now)
+        if created or {"title", "channel", "description"} & set(changes):
+            self._reindex(video_id)
+        return {"ok": True, "video_id": video_id, "new": created}
+
     def _refresh_watch_totals(self, video_id: str, now: str) -> None:
         rows = self.db.execute(
             "SELECT started_at, updated_at, ranges, tz, source, position, day FROM sessions WHERE video_id = ?", (video_id,)
         ).fetchall()
-        measured = [row for row in rows if row["source"] != "history"]
+        measured = [row for row in rows if row["source"] not in ("history", "shared")]
         history = [row for row in rows if row["source"] == "history"]
+        # A reel sent in a message: a time, and no seconds.
+        shared = [row for row in rows if row["source"] == "shared"]
         merged = text.merge_ranges([r for row in measured for r in json.loads(row["ranges"])])
         # YouTube's history also lists what was played in this browser. On a day the extension
         # measured, its times stand; a history entry adds a time only for a day it alone knows.
         measured_days = {local_day(row[key], row["tz"]) for row in measured for key in ("started_at", "updated_at")}
-        timed = measured + [row for row in history if row["day"] not in measured_days]
+        timed = measured + [row for row in history if row["day"] not in measured_days] + shared
         first = min(((row["started_at"], row["tz"]) for row in timed if row["started_at"]), default=(None, None))
         last = max(((row["updated_at"], row["tz"]) for row in timed if row["updated_at"]), default=(None, None))
         # How far the video got on any device. It is one number for the video, not seconds played.
@@ -455,12 +526,13 @@ class Store:
         duration = self.db.execute("SELECT duration FROM videos WHERE id = ?", (video_id,)).fetchone()["duration"]
         if reached is not None and duration:
             reached = min(reached, duration)
+        sent = min(((row["started_at"], row["tz"]) for row in shared if row["started_at"]), default=(None, None))
         self.db.execute(
             "UPDATE videos SET watched_ranges = ?, watched_seconds = ?, history_seconds = ?, first_watched_at = ?, "
-            "last_watched_at = ?, first_watched_day = ?, last_watched_day = ?, updated_at = ? WHERE id = ?",
+            "last_watched_at = ?, first_watched_day = ?, last_watched_day = ?, shared_at = ?, shared_day = ?, updated_at = ? WHERE id = ?",
             (
                 json.dumps(merged), max(text.ranges_total(merged), reached or 0.0), reached if history else None,
-                first[0], last[0], local_day(*first), local_day(*last), now, video_id,
+                first[0], last[0], local_day(*first), local_day(*last), sent[0], local_day(*sent), now, video_id,
             ),
         )
 
@@ -730,7 +802,7 @@ class Store:
     def stored_captions(self, kind="auto") -> list:
         """Videos whose stored transcript is YouTube captions of this kind ("auto" or "manual")."""
         rows = self.db.execute(
-            "SELECT id FROM videos WHERE transcript_status = 'ok' AND transcript_source = 'youtube-captions' "
+            "SELECT id FROM videos WHERE transcript_status = 'ok' AND transcript_source = 'youtube-captions' AND id NOT LIKE 'ig:%' "
             "AND transcript_kind = ? ORDER BY last_watched_at DESC",
             (kind,),
         ).fetchall()
@@ -783,6 +855,18 @@ class Store:
             return 0.0
         return max(0.0, (until - datetime.now(timezone.utc)).total_seconds())
 
+    def needs_media_url(self, limit: int = 20) -> list:
+        """Instagram reels whose transcript is still to be made after a try failed: their video's
+        link may have expired, and the extension sends a fresh one when it reads the messages."""
+        return [
+            row["id"]
+            for row in self.db.execute(
+                "SELECT id FROM videos WHERE id LIKE 'ig:%' AND (transcript_status = 'error' "
+                "OR (transcript_status = 'pending' AND transcript_attempts > 0)) ORDER BY last_watched_at DESC LIMIT ?",
+                (int(limit),),
+            )
+        ]
+
     def transcripts_waiting(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM videos WHERE transcript_status = 'pending'").fetchone()[0]
 
@@ -812,6 +896,7 @@ class Store:
         data = dict(row)
         data["watched_ranges"] = json.loads(data.get("watched_ranges") or "[]")
         data["url"] = video_url(data["id"])
+        data["platform"] = "instagram" if is_instagram(data["id"]) else "youtube"
         return data
 
     def _filters(self, after=None, before=None, channel=None, alias="v", saved=None):
@@ -862,6 +947,7 @@ class Store:
             "COALESCE(SUM(transcript_status = 'pending'), 0) AS pending, "
             "COALESCE(SUM(transcript_status IN ('none', 'error')), 0) AS without_transcript, "
             "COALESCE(SUM(last_watched_at IS NULL AND saved_at IS NOT NULL), 0) AS saved, "
+            "COALESCE(SUM(id LIKE 'ig:%'), 0) AS reels, "
             "COALESCE(SUM(watched_seconds), 0) AS watched_seconds, MAX(last_watched_at) AS last_watched_at, "
             "MAX(last_watched_day) AS last_watched_day "
             "FROM videos"

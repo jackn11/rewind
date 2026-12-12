@@ -2,10 +2,10 @@
   "manifest_version": 3,
   "name": "Rewind",
   "version": "0.0.0",
-  "description": "Keeps the YouTube videos you watch, with their transcripts, on your own computer for your AI agents.",
+  "description": "Keeps the YouTube videos you watch and the Instagram reels you send yourself, with their transcripts, on your own computer for your AI agents.",
   "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
-  "permissions": ["nativeMessaging", "storage", "alarms"],
-  "host_permissions": ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://www.youtube-nocookie.com/*"],
+  "permissions": ["nativeMessaging", "storage", "alarms", "declarativeNetRequestWithHostAccess"],
+  "host_permissions": ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://www.youtube-nocookie.com/*", "https://www.instagram.com/*"],
   "action": {
     "default_title": "Rewind",
     "default_popup": "popup.html",

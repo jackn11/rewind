@@ -11,8 +11,8 @@ import subprocess
 import sys
 import time
 
-from . import fetch, paths
-from .store import Store, StoreError, now_iso
+from . import fetch, instagram, paths
+from .store import Store, StoreError, is_instagram, now_iso
 
 try:
     import fcntl
@@ -96,6 +96,14 @@ def _pace(cfg: dict) -> None:
         _allowance.take()
 
 
+def fetch_one(store: Store, video_id: str, cfg: dict) -> dict:
+    """The transcript op for one video: YouTube's captions, or an Instagram reel's audio."""
+    if is_instagram(video_id):
+        video = store.video(video_id) or {}
+        return instagram.fetch_reel(video_id, cfg, media_url=video.get("media_url"), duration=video.get("duration"))
+    return fetch.fetch(video_id, cfg)
+
+
 REFUSALS_BEFORE_STOPPING = 3
 HOLD_MINUTES = 60
 _said_held = [False]
@@ -115,7 +123,7 @@ def fetch_due(store: Store, cfg: dict, limit: int = 20, verbose: bool = False) -
         _pace(cfg)
         started = time.time()
         try:
-            op = fetch.fetch(video_id, cfg)
+            op = fetch_one(store, video_id, cfg)
         except fetch.FetchError as exc:
             op = store.retry_op(video_id, str(exc))
         except Exception as exc:
@@ -129,7 +137,9 @@ def fetch_due(store: Store, cfg: dict, limit: int = 20, verbose: bool = False) -
             print(message, file=sys.stderr)
         _last_fetch[0] = time.monotonic()
         done += 1
-        refused_in_a_row = refused_in_a_row + 1 if op["status"] in ("pending", "error") and fetch.refused(op.get("error") or "") else 0
+        # Only YouTube's refusals count: Instagram's have nothing to do with this address.
+        if not is_instagram(video_id):
+            refused_in_a_row = refused_in_a_row + 1 if op["status"] in ("pending", "error") and fetch.refused(op.get("error") or "") else 0
         if refused_in_a_row >= REFUSALS_BEFORE_STOPPING:
             # Asking for the rest would only add to it: they wait, untried, until the hold is over.
             store.hold_fetching(HOLD_MINUTES)
@@ -167,7 +177,7 @@ def fetch_again(store: Store, cfg: dict, video_ids, verbose: bool = False) -> di
         _pace(cfg)
         started = time.time()
         try:
-            op = fetch.fetch(video_id, cfg)
+            op = fetch_one(store, video_id, cfg)
             refused_in_a_row = 0
         except Exception as exc:  # a refusal, no network: the stored transcript stays
             op = {"status": "error", "error": str(exc) or type(exc).__name__}
