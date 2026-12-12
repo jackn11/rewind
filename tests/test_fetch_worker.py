@@ -422,6 +422,21 @@ class Worker(LibraryCase):
         self.assertEqual(copy.video("AAAAAAAAAAA")["watched_seconds"], 40.0)
         copy.close()
 
+    def test_records_that_arrive_while_forwarding_go_on_the_next_round(self):
+        # The other machine is slow and every trip there sees a new record queued meanwhile, as in
+        # a long first reading: forwarding must still end, so that transcripts are fetched.
+        library = self.home / "rewind.db"
+        script = (
+            "import sys, uuid; sys.stdin.read(); sys.path.insert(0, {src!r}); "
+            "from rewind_context.store import Store; s = Store({db!r}); "
+            "s.apply({{'type': 'watch', 'video': {{'id': 'BBBBBBBBBBB'}}, 'session': {{'id': uuid.uuid4().hex, 'seconds': 40}}}}, queue=True)"
+        ).format(src=str(ROOT / "src"), db=str(library))
+        self.configure(forward_command=[sys.executable, "-c", script])
+        self.store.apply(watch(), queue=True)
+        self.assertEqual(worker.forward(self.store, paths.load_config()), 1)
+        self.assertEqual(self.store.outbox_size(), 1)
+        self.assertEqual(worker.forward(self.store, paths.load_config()), 1)
+
     def test_records_wait_when_the_other_machine_cannot_be_reached(self):
         self.configure(forward_command=[sys.executable, "-c", "import sys; sys.exit(3)"])
         self.store.apply(watch(), queue=True)

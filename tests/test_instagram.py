@@ -10,7 +10,7 @@ from unittest import mock
 
 from helpers import LibraryCase, transcript, watch
 from rewind_context import fetch, host, instagram, mcp, transcribe, worker
-from rewind_context.store import StoreError, video_url
+from rewind_context.store import RELINKS_AT_MOST, RETRY_MINUTES, StoreError, video_url
 
 REEL = "ig:Cabc123XYZ_"
 
@@ -80,8 +80,22 @@ class Sharing(LibraryCase):
         self.assertEqual(self.store.needs_media_url(), [REEL])
         self.store.apply(share(media_url="https://cdn.test/fresh.mp4"))
         video = self.store.video(REEL)
-        self.assertEqual((video["transcript_status"], video["transcript_attempts"], video["media_url"]), ("pending", 0, "https://cdn.test/fresh.mp4"))
+        # One more try with the fresh link.
+        self.assertEqual((video["transcript_status"], video["transcript_attempts"], video["media_url"]), ("pending", len(RETRY_MINUTES) - 1, "https://cdn.test/fresh.mp4"))
         self.assertIn(REEL, self.store.due_transcripts())
+        self.assertEqual(self.store.needs_media_url(), [])
+
+    def test_only_an_expired_link_is_asked_for_again_and_only_a_few_times(self):
+        self.store.apply(share())
+        self.store.apply({"type": "transcript", "video_id": REEL, "status": "error", "error": "the speech model failed", "attempts": 9})
+        self.assertEqual(self.store.needs_media_url(), [])
+        self.store.apply(share(media_url="https://cdn.test/other.mp4"))
+        self.assertEqual(self.store.video(REEL)["transcript_status"], "error")
+        for n in range(RELINKS_AT_MOST):
+            self.store.apply({"type": "transcript", "video_id": REEL, "status": "error", "error": "the link to the reel's video has expired (HTTP 403)", "attempts": 9})
+            self.assertEqual(self.store.needs_media_url(), [REEL])
+            self.store.apply(share(media_url=f"https://cdn.test/fresh{n}.mp4"))
+        self.store.apply({"type": "transcript", "video_id": REEL, "status": "error", "error": "the link to the reel's video has expired (HTTP 403)", "attempts": 9})
         self.assertEqual(self.store.needs_media_url(), [])
 
     def test_a_transcript_does_not_take_the_place_of_the_reels_caption(self):
@@ -183,6 +197,13 @@ class Transcripts(LibraryCase):
         self.assertEqual(op["status"], "ok")
         self.assertEqual(self.heard, [b"audio from the page"])
 
+    def test_an_expired_link_is_not_taken_for_a_deleted_reel(self):
+        Server.status = 403
+        refusal = fetch.FetchError("This content is unavailable for certain audiences")
+        with mock.patch.object(instagram, "download_page", side_effect=refusal):
+            with self.assertRaises(fetch.FetchError):
+                instagram.fetch_reel(REEL, {"transcribe": "local"}, media_url=self.url)
+
     def test_a_deleted_reel_is_final(self):
         Server.status = 404
         with mock.patch.object(instagram, "download_page", side_effect=fetch.FetchError("This content is unavailable: the post has been removed")):
@@ -216,6 +237,27 @@ class Transcripts(LibraryCase):
             worker.fetch_due(self.store, {"transcribe": "local"})
         self.assertEqual(self.store.fetching_held_seconds(), 0.0)
         self.assertEqual(sorted(self.store.needs_media_url()), ["ig:Reel0abcdef", "ig:Reel1abcdef", "ig:Reel2abcdef"])
+
+    def test_reels_are_made_while_youtube_is_held_off_and_take_none_of_its_allowance(self):
+        def download(media_url, folder):
+            path = Path(folder) / "reel.mp4"
+            path.write_bytes(Server.body)
+            return path
+
+        patch = mock.patch.object(instagram, "download", download)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.store.apply(watch())
+        self.store.apply(share())
+        self.store.hold_fetching(60)
+        cfg = {"transcribe": "local", "fetch_pause_seconds": 3, "fetches_per_hour": 240}
+        before = (worker._allowance.left, worker._last_fetch[0])
+        with mock.patch.object(worker.time, "sleep") as sleep:
+            self.assertEqual(worker.fetch_due(self.store, cfg), 1)
+        sleep.assert_not_called()
+        self.assertEqual((worker._allowance.left, worker._last_fetch[0]), before)
+        self.assertEqual(self.store.video(REEL)["transcript_status"], "ok")
+        self.assertEqual(self.store.video("AAAAAAAAAAA")["transcript_status"], "pending")
 
 
 if __name__ == "__main__":

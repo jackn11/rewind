@@ -38,7 +38,7 @@ from . import paths, text
 # A YouTube video's id, or "ig:" and an Instagram reel's code.
 VIDEO_ID = re.compile(r"^(?:[A-Za-z0-9_-]{11}|ig:[A-Za-z0-9_-]{5,80})$")
 DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # How long to wait before trying a video's captions again, by attempt number.
 RETRY_MINUTES = [2, 10, 60, 360, 1440, 1440, 2880, 5760]
@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS videos (
     shared_at TEXT,
     shared_day TEXT,
     media_url TEXT,
+    media_relinks INTEGER NOT NULL DEFAULT 0,
     transcript_status TEXT NOT NULL DEFAULT 'pending',
     transcript_lang TEXT,
     transcript_kind TEXT,
@@ -185,7 +186,13 @@ ADDED_COLUMNS = [
     ("videos", "shared_at", "TEXT"),
     ("videos", "shared_day", "TEXT"),
     ("videos", "media_url", "TEXT"),
+    ("videos", "media_relinks", "INTEGER NOT NULL DEFAULT 0"),
 ]
+
+# A reel whose video link expired is given a fresh one by the extension at most this many times.
+RELINKS_AT_MOST = 3
+# What instagram.download says when the link it was given no longer works.
+LINK_FAILED = "%link to the reel's video%"
 
 FTS_SCHEMA = """
 CREATE VIRTUAL TABLE IF NOT EXISTS video_index USING fts5(
@@ -484,11 +491,12 @@ class Store:
         media_url = op.get("media_url")
         if isinstance(media_url, str) and media_url.startswith("https://") and media_url != row["media_url"]:
             changes["media_url"] = media_url
-            # A fresh link is what a reel whose old link had expired was waiting for.
-            if row["transcript_status"] in ("pending", "error"):
-                changes.update(transcript_status="pending", transcript_next_at=now)
+            # A fresh link is what a reel whose old link had expired was waiting for. It is tried
+            # at once; one that ran out of tries gets one more.
+            if row["transcript_status"] in ("pending", "error") and "link to the reel's video" in (row["transcript_error"] or ""):
+                changes.update(transcript_status="pending", transcript_next_at=now, transcript_error=None, media_relinks=(row["media_relinks"] or 0) + 1)
                 if row["transcript_status"] == "error":
-                    changes["transcript_attempts"] = 0
+                    changes["transcript_attempts"] = len(RETRY_MINUTES) - 1
         if changes:
             changes["updated_at"] = now
             sets = ", ".join(f"{name} = ?" for name in changes)
@@ -767,20 +775,22 @@ class Store:
 
     # ---- transcript fetch queue -----------------------------------------------------------
 
-    def due_transcripts(self, limit: int = 20) -> list:
+    def due_transcripts(self, limit: int = 20, instagram_only: bool = False) -> list:
         rows = self.db.execute(
             "SELECT id FROM videos WHERE transcript_status = 'pending' "
             "AND (transcript_next_at IS NULL OR transcript_next_at <= ?) "
+            + ("AND id LIKE 'ig:%' " if instagram_only else "") +
             # What was watched comes first, then what is only saved, in the list's order.
             "ORDER BY last_watched_at DESC, saved_at DESC, saved_place LIMIT ?",
             (now_iso(), limit),
         ).fetchall()
         return [row["id"] for row in rows]
 
-    def seconds_to_next_retry(self):
+    def seconds_to_next_retry(self, instagram_only: bool = False):
         """How long until a transcript that failed may be tried again; None when none is waiting."""
         row = self.db.execute(
             "SELECT MIN(transcript_next_at) AS at FROM videos WHERE transcript_status = 'pending' AND transcript_next_at IS NOT NULL"
+            + (" AND id LIKE 'ig:%'" if instagram_only else "")
         ).fetchone()
         if not row or not row["at"]:
             return None
@@ -856,14 +866,15 @@ class Store:
         return max(0.0, (until - datetime.now(timezone.utc)).total_seconds())
 
     def needs_media_url(self, limit: int = 20) -> list:
-        """Instagram reels whose transcript is still to be made after a try failed: their video's
-        link may have expired, and the extension sends a fresh one when it reads the messages."""
+        """Instagram reels whose transcript could not be made because their video's link had
+        expired: the extension sends a fresh one when it reads the messages."""
         return [
             row["id"]
             for row in self.db.execute(
-                "SELECT id FROM videos WHERE id LIKE 'ig:%' AND (transcript_status = 'error' "
-                "OR (transcript_status = 'pending' AND transcript_attempts > 0)) ORDER BY last_watched_at DESC LIMIT ?",
-                (int(limit),),
+                "SELECT id FROM videos WHERE id LIKE 'ig:%' AND transcript_status IN ('pending', 'error') "
+                "AND transcript_attempts > 0 AND transcript_error LIKE ? AND media_relinks < ? "
+                "ORDER BY last_watched_at DESC LIMIT ?",
+                (LINK_FAILED, RELINKS_AT_MOST, int(limit)),
             )
         ]
 
@@ -874,6 +885,10 @@ class Store:
 
     def outbox(self, limit: int = 200) -> list:
         return self.db.execute("SELECT seq, payload FROM outbox ORDER BY seq LIMIT ?", (limit,)).fetchall()
+
+    def outbox_last(self) -> int:
+        """The newest queued record's number; 0 when nothing is queued."""
+        return self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM outbox").fetchone()[0]
 
     def outbox_done(self, upto_seq: int) -> None:
         with self.db:

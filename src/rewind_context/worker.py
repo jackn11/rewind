@@ -112,15 +112,16 @@ _said_held = [False]
 def fetch_due(store: Store, cfg: dict, limit: int = 20, verbose: bool = False) -> int:
     done = 0
     held = store.fetching_held_seconds()
-    if held:
-        if verbose and not _said_held[0]:
-            _said_held[0] = True
-            print(f"YouTube is refusing this address: transcripts wait another {max(1, round(held / 60))} min (rewind fetch --retry tries now)", file=sys.stderr)
-        return 0
+    if held and verbose and not _said_held[0]:
+        _said_held[0] = True
+        print(f"YouTube is refusing this address: transcripts wait another {max(1, round(held / 60))} min (rewind fetch --retry tries now)", file=sys.stderr)
     forwarding = bool(cfg.get("forward_command"))
     refused_in_a_row = 0
-    for video_id in store.due_transcripts(limit):
-        _pace(cfg)
+    # While YouTube is held off, Instagram reels are still made: their videos come from elsewhere.
+    for video_id in store.due_transcripts(limit, instagram_only=bool(held)):
+        reel = is_instagram(video_id)
+        if not reel:
+            _pace(cfg)  # YouTube's limits; a reel's video comes from Instagram's servers
         started = time.time()
         try:
             op = fetch_one(store, video_id, cfg)
@@ -135,10 +136,10 @@ def fetch_due(store: Store, cfg: dict, limit: int = 20, verbose: bool = False) -
         log(message)
         if verbose:
             print(message, file=sys.stderr)
-        _last_fetch[0] = time.monotonic()
         done += 1
         # Only YouTube's refusals count: Instagram's have nothing to do with this address.
-        if not is_instagram(video_id):
+        if not reel:
+            _last_fetch[0] = time.monotonic()
             refused_in_a_row = refused_in_a_row + 1 if op["status"] in ("pending", "error") and fetch.refused(op.get("error") or "") else 0
         if refused_in_a_row >= REFUSALS_BEFORE_STOPPING:
             # Asking for the rest would only add to it: they wait, untried, until the hold is over.
@@ -174,7 +175,9 @@ def fetch_again(store: Store, cfg: dict, video_ids, verbose: bool = False) -> di
             if verbose:
                 print(message, file=sys.stderr)
             break
-        _pace(cfg)
+        reel = is_instagram(video_id)
+        if not reel:
+            _pace(cfg)
         started = time.time()
         try:
             op = fetch_one(store, video_id, cfg)
@@ -182,7 +185,8 @@ def fetch_again(store: Store, cfg: dict, video_ids, verbose: bool = False) -> di
         except Exception as exc:  # a refusal, no network: the stored transcript stays
             op = {"status": "error", "error": str(exc) or type(exc).__name__}
             refused_in_a_row += 1
-        _last_fetch[0] = time.monotonic()
+        if not reel:
+            _last_fetch[0] = time.monotonic()
         if op.get("status") == "ok":
             store.apply(op, queue=forwarding)
             counts["replaced"] += 1
@@ -212,8 +216,11 @@ def forward(store: Store, cfg: dict, verbose: bool = False) -> int:
         command = [command]
     command = [os.path.expanduser(part) for part in command]
     sent = 0
+    # Only what is queued now: records that keep coming in (a long first reading) would otherwise
+    # keep this going while no transcript is fetched. They go on the next round.
+    last = store.outbox_last()
     while True:
-        rows = store.outbox(200)
+        rows = [row for row in store.outbox(200) if row["seq"] <= last]
         if not rows:
             return sent
         payload = "".join(row["payload"] + "\n" for row in rows).encode("utf-8")
@@ -350,6 +357,9 @@ def _until_something_is_due(store: Store, cfg: dict):
         if held:
             if store.transcripts_waiting():
                 waits.append(held)
+            reel = store.seconds_to_next_retry(instagram_only=True)  # reels are not held
+            if reel is not None:
+                waits.append(reel)
         else:
             retry = store.seconds_to_next_retry()
             if retry is not None:

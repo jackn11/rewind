@@ -173,6 +173,7 @@ def _watched(video: dict) -> str:
     when = last if first == last else f"{first} to {last}"
     if only_sent(video):
         length = f"; it is {text.fmt_time(video['duration'])} long" if video.get("duration") else ""
+        when = last if first == last else f"first {first}, last {last}"
         return f"sent to themselves on Instagram {when} (they saw it, but how much of it they watched is not known{length})"
     return f"watched {when} ({_amount(video)})"
 
@@ -266,7 +267,7 @@ def format_list(store: Store, args: dict) -> str:
 
 def parse_video_id(value) -> str:
     value = str(value or "").strip()
-    reel = re.search(r"instagram\.com/(?:reels?|p)/([\w-]{5,80})", value)
+    reel = re.search(r"instagram\.com/(?:[\w.]+/)?(?:reels?|p)/([\w-]{5,80})", value)
     if reel:
         return f"ig:{reel.group(1)}"
     if value.startswith("ig:"):
@@ -292,6 +293,8 @@ def format_transcript(store: Store, args: dict) -> str:
     ranges = video.get("watched_ranges") or []
     if only_saved(video):
         head.append(f"The user has this {_watched(video)}.")
+    elif only_sent(video):
+        head.append(f"The user {_watched(video).replace('sent to', 'sent it to', 1)}")
     else:
         head.append(f"The user {_watched(video)}" + (f": {text.fmt_ranges(ranges)}" if ranges else ""))
 

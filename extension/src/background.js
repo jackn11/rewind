@@ -277,14 +277,38 @@ async function instagramAllowed() {
 }
 
 // Reels the signed-in Instagram account sent to itself. The chat is read from its newest message
-// back until a message read before, all the way back the first time; each new reel's details are
-// asked for once, a few seconds apart.
+// back to the newest one read before; the first time, and until it is done, it also goes on back
+// from where the last reading stopped, a hundred pages at a time. Each reel found waits in a queue
+// until its details have been asked for, a few seconds apart, sixty at most in a reading; so a
+// reading cut short by an error or the limit loses nothing, and the next one carries on.
+//
+// Kept between readings: instagramSeen (every message read, by id, with its time),
+// instagramQueue (reels found and not yet passed on), instagramReels (reels passed on, for
+// asking again when a video link expires), instagramBack (where the walk back stopped: a cursor,
+// or null once the start of the chat was reached; absent before the first reading).
 async function importInstagram() {
-  const stored = await api.storage.local.get(['paused', 'instagram', 'instagramSent', 'instagramThread', 'instagramState']);
+  const stored = await api.storage.local.get(['paused', 'instagram', 'instagramSent', 'instagramSeen', 'instagramQueue', 'instagramReels', 'instagramBack', 'instagramBackFailed', 'instagramThread', 'instagramNotSelf', 'instagramState']);
   if (stored.paused || stored.instagram === false) return null;
-  const before = stored.instagramState || {};
-  const state = { at: Date.now(), signedIn: false, chat: false, messages: 0, reels: 0, passedOn: 0, whole: Boolean(before.whole), problem: '' };
-  const sent = stored.instagramSent || {};
+  const state = { at: Date.now(), signedIn: false, chat: false, messages: 0, reels: 0, passedOn: 0, whole: false, problem: '' };
+  let seen = stored.instagramSeen || {};
+  let reels = stored.instagramReels || {};
+  let queue = Array.isArray(stored.instagramQueue) ? stored.instagramQueue : [];
+  let back = 'instagramBack' in stored ? stored.instagramBack : undefined;
+  if (stored.instagramSent) {
+    // From 0.1.3 and 0.1.4: what they passed on is known, but not how far back they read.
+    for (const [id, mark] of Object.entries(stored.instagramSent)) {
+      if (mark && mark.c) { seen[id] = mark.t || 0; reels[id] = mark; }
+    }
+    await api.storage.local.set({ instagramSeen: seen, instagramReels: reels });
+    await api.storage.local.remove('instagramSent');
+  }
+  const notSelf = Array.isArray(stored.instagramNotSelf) ? stored.instagramNotSelf : [];
+  const keep = async () => {
+    await api.storage.local.set({ instagramSeen: newest(seen), instagramQueue: queue, instagramReels: newest(reels, 't') });
+    // No place to go on from (see below) means the next reading starts again from the newest.
+    if (back === undefined) await api.storage.local.remove('instagramBack');
+    else await api.storage.local.set({ instagramBack: back });
+  };
   try {
     // Until the user agrees to it (see the popup), there is no access to Instagram.
     state.access = await instagramAllowed();
@@ -296,64 +320,122 @@ async function importInstagram() {
     if (!page.signedIn) return null;
     await instagramOrigin();
     let thread = stored.instagramThread && stored.instagramThread.viewer === page.account ? stored.instagramThread.id : '';
-    if (!thread) thread = Instagram.selfThread(await instagramQuery(page, 'inbox'));
+    if (!thread) thread = Instagram.selfThread(await instagramQuery(page, 'inbox'), notSelf);
     if (!thread) return null; // no chat with oneself yet
     const first = Instagram.threadIn(await instagramQuery(page, 'thread', thread));
     let read = Instagram.messages(first);
     if (!first || !Instagram.onlyFrom(first, read.list)) {
+      // Never read again: a chat that only looked like one with oneself.
+      await api.storage.local.set({ instagramNotSelf: [...notSelf, thread].slice(-20) });
       await api.storage.local.remove('instagramThread');
       throw new Error('the Instagram chat that was read is not a chat with yourself');
     }
     state.chat = true;
     await api.storage.local.set({ instagramThread: { id: thread, viewer: page.account } });
-    const fresh = [];
-    for (let pages = 1; ; pages += 1) {
-      state.messages += read.list.length;
-      const unseen = read.list.filter((message) => !(message.id in sent));
-      fresh.push(...unseen);
-      // Older pages hold only what was read before, unless an earlier reading stopped short.
-      if (!read.more) { state.whole = true; break; }
-      if (state.whole && unseen.length < read.list.length) break;
-      if (pages >= INSTAGRAM_PAGES_AT_MOST) break;
+
+    // What a page adds: every message it holds is seen, and its reels wait in the queue.
+    const take = (list) => {
+      for (const message of list) {
+        if (message.id in seen) continue;
+        seen[message.id] = message.at;
+        if (message.shared && message.media) queue.push({ id: message.id, at: message.at, code: message.shared.code, kind: message.shared.kind, media: message.media });
+      }
+    };
+    const older = async (cursor) => {
+      // An extension call between pages: it keeps Chrome's service worker awake, and a pause
+      // set in the popup meanwhile ends the reading.
+      if ((await api.storage.local.get('paused')).paused) throw new Error('paused');
       await new Promise((resolve) => setTimeout(resolve, SAVED_PAUSE_MS));
-      const older = Instagram.threadIn(await instagramQuery(page, 'older', thread, read.cursor));
-      read = Instagram.messages(older);
-      if (!older || !Instagram.onlyFrom(first, read.list)) throw new Error('an older page of the Instagram chat could not be read');
+      const answer = Instagram.threadIn(await instagramQuery(page, 'older', thread, cursor));
+      const next = Instagram.messages(answer);
+      if (!answer || !Instagram.onlyFrom(first, next.list)) throw new Error('an older page of the Instagram chat could not be read');
+      if (next.more && (!next.cursor || next.cursor === cursor)) throw new Error('Instagram gave the same page of the chat twice');
+      return next;
+    };
+
+    // The newest messages, back to the first one read before. Kept only once it joins up with
+    // what was read before, so a reading cut short here leaves no gap.
+    let pages = 1;
+    const recent = [];
+    for (;;) {
+      state.messages += read.list.length;
+      const joined = back !== undefined && read.list.some((message) => message.id in seen);
+      recent.push(...read.list);
+      if (joined) break;
+      if (!read.more) { back = null; break; }
+      if (pages >= INSTAGRAM_PAGES_AT_MOST) {
+        // More new messages than one reading takes: the next one goes on from here.
+        back = read.cursor;
+        break;
+      }
+      read = await older(read.cursor);
+      pages += 1;
     }
+    take(recent);
+    await keep();
+    // Then on back from where the walk stopped before, each page kept as it comes. A place
+    // Instagram no longer answers for, three readings in a row, is given up: the next reading
+    // starts again from the newest message, skipping what it has seen.
+    let resumed = false;
+    while (back && pages < INSTAGRAM_PAGES_AT_MOST) {
+      try {
+        read = await older(back);
+      } catch (error) {
+        const counts = !resumed && error.message !== 'paused';
+        if (counts && (stored.instagramBackFailed || 0) >= 2) back = undefined;
+        await keep();
+        if (counts) await api.storage.local.set({ instagramBackFailed: back === undefined ? 0 : (stored.instagramBackFailed || 0) + 1 });
+        throw error;
+      }
+      if (!resumed) { resumed = true; await api.storage.local.set({ instagramBackFailed: 0 }); }
+      pages += 1;
+      state.messages += read.list.length;
+      take(read.list);
+      back = read.more ? read.cursor : null;
+      await keep();
+    }
+
     // Reels whose video link expired before their transcript was made are asked for again.
     const relink = new Set(Array.isArray(host.relink) ? host.relink : []);
-    const again = Object.entries(sent).filter(([, mark]) => mark && mark.c && relink.has(`ig:${mark.c}`)).map(([id, mark]) => ({
-      id, at: mark.t, sender: '', shared: { kind: 'reel', code: mark.c }, media: mark.m, owner: '',
-    }));
-    const wanted = [...fresh.filter((message) => message.shared && message.media), ...again];
+    const again = Object.entries(reels).filter(([id, mark]) => mark && mark.c && relink.has(`ig:${mark.c}`) && !queue.some((item) => item.id === id))
+      .map(([id, mark]) => ({ id, at: mark.t, code: mark.c, kind: 'reel', media: mark.m }));
+    queue.sort((a, b) => b.at - a.at);
+    const wanted = [...again, ...queue];
     state.reels = wanted.length;
     let asked = 0;
-    for (const message of wanted) {
+    for (const item of wanted) {
       if (asked >= INSTAGRAM_REELS_AT_MOST) break;
+      if ((await api.storage.local.get('paused')).paused) break;
       if (asked) await new Promise((resolve) => setTimeout(resolve, INSTAGRAM_PAUSE_MS));
       asked += 1;
-      const reel = await instagramMedia(message.media);
+      const reel = await instagramMedia(item.media);
       if (reel) {
+        const message = { id: item.id, at: item.at, sender: '', shared: { kind: item.kind, code: item.code }, media: item.media, owner: '' };
         await native({ type: 'batch', ops: [stamp(Instagram.op(message, reel))] });
+        reels[item.id] = { c: item.code, t: item.at, m: item.media };
         state.passedOn += 1;
       }
-      sent[message.id] = reel ? { c: message.shared.code, t: message.at, m: message.media } : 0;
-      await api.storage.local.set({ instagramSent: sent });
+      // Passed on, or not a video (a photo, or gone): out of the queue either way.
+      queue = queue.filter((other) => other.id !== item.id);
+      await keep();
     }
-    // Messages that are not reels are remembered too, so they are not looked at again; and a
-    // reel left for the next reading is not marked.
-    const left = new Set(wanted.slice(asked).map((message) => message.id));
-    for (const message of fresh) if (!(message.id in sent) && !left.has(message.id) && !(message.shared && message.media)) sent[message.id] = 0;
-    if (left.size) state.whole = false;
-    const ids = Object.keys(sent);
-    for (const id of ids.slice(0, Math.max(0, ids.length - INSTAGRAM_REMEMBER))) delete sent[id];
-    await api.storage.local.set({ instagramSent: sent });
+    state.whole = back === null && !queue.length;
   } catch (error) {
-    state.problem = String((error && error.message) || error);
+    const problem = String((error && error.message) || error);
+    state.problem = problem === 'paused' ? '' : problem;
   } finally {
+    state.queued = queue.length;
     await api.storage.local.set({ instagramState: state });
   }
   return state;
+}
+
+// The newest entries of a record kept by message id, at most INSTAGRAM_REMEMBER of them.
+function newest(record, field) {
+  const entries = Object.entries(record);
+  if (entries.length <= INSTAGRAM_REMEMBER) return record;
+  const time = ([, value]) => Number(field ? value && value[field] : value) || 0;
+  return Object.fromEntries(entries.sort((a, b) => time(b) - time(a)).slice(0, INSTAGRAM_REMEMBER));
 }
 
 let readingInstagram = null;

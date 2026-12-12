@@ -21,6 +21,9 @@ AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 
 
 # yt-dlp's words when Instagram will not show a reel to a program that is not signed in.
 NEEDS_SIGN_IN = ("login required", "rate-limit reached", "requested content is not available", "log in", "sign in")
+# yt-dlp's words for a reel that is gone; and words it also uses for one that is still there.
+GONE = ("has been removed", "deleted")
+MAYBE_GONE = ("private", "unavailable", "not found")
 
 
 def page_url(video_id: str) -> str:
@@ -93,9 +96,11 @@ def fetch_reel(video_id: str, cfg: dict, media_url=None, duration=None, workdir=
                 media = download_page(video_id, cfg, folder)
             except fetch.FetchError as second:
                 said = str(second).lower()
-                if any(marker in said for marker in ("private", "unavailable", "not found", "has been removed", "deleted")) and not any(
-                    marker in said for marker in NEEDS_SIGN_IN
-                ):
+                # When the link the extension sent had only expired, the reel is there: yt-dlp's
+                # words are not trusted over that, and the extension is asked for a fresh link.
+                expired = "has expired" in str(first)
+                gone = any(marker in said for marker in GONE) or (not expired and any(marker in said for marker in MAYBE_GONE))
+                if gone and not any(marker in said for marker in NEEDS_SIGN_IN):
                     op.update(status="none", error="the reel is no longer on Instagram, or is private")
                     return op
                 raise fetch.FetchError(f"{first}; Instagram would not give the reel to yt-dlp either ({str(second)[:160]})")

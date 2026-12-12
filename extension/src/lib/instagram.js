@@ -13,7 +13,7 @@
     older: { name: 'IGDMessageListOffMsysQuery', doc: '40483612347953686' },
   };
   const PAGE = { __relay_internal__pv__IGDInitialMessagePageCountrelayprovider: 20, __relay_internal__pv__IGDStoryReplyGroupingEnabledrelayprovider: false };
-  const SHARED = /^https:\/\/(?:www\.)?instagram\.com\/(reels?|p)\/([\w-]{5,80})/;
+  const SHARED = /^https:\/\/(?:www\.)?instagram\.com\/(?:[\w.]+\/)?(reels?|p)\/([\w-]{5,80})/;
 
   // What a page of the signed-in web app holds that its queries need.
   function tokens(html) {
@@ -85,12 +85,12 @@
   }
 
   // The chat with nobody but the account itself, from the inbox. Null when there is none.
-  function selfThread(data) {
+  function selfThread(data, skip = []) {
     let found = null;
     const walk = (node) => {
       if (found || !node || typeof node !== 'object') return;
       if (Array.isArray(node)) { node.forEach(walk); return; }
-      if (typeof node.thread_fbid === 'string' && Array.isArray(node.usersWithoutViewer) && !node.usersWithoutViewer.length && node.is_group !== true) {
+      if (typeof node.thread_fbid === 'string' && Array.isArray(node.usersWithoutViewer) && !node.usersWithoutViewer.length && node.is_group !== true && !skip.includes(node.thread_fbid)) {
         found = node.thread_fbid;
         return;
       }
